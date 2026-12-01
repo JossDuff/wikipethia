@@ -425,6 +425,20 @@ fn checkpoints_and_mirror_flags_roundtrip_in_meta() {
     assert_eq!(store.checkpoint("writer.lock").unwrap(), None);
 }
 
+/// A corpus says when it was last updated only once a full update has told
+/// it — and the latest one wins.
+#[test]
+fn the_last_update_time_is_absent_until_recorded() {
+    let store = Store::open_in_memory().unwrap();
+    assert_eq!(store.updated_at().unwrap(), None);
+    store.set_updated_at(1_787_616_000).unwrap();
+    assert_eq!(store.updated_at().unwrap(), Some(1_787_616_000));
+    store.set_updated_at(1_796_142_690).unwrap();
+    assert_eq!(store.updated_at().unwrap(), Some(1_796_142_690));
+    // Not a source's key: no source id can read or clobber it.
+    assert_eq!(store.checkpoint("updated.at").unwrap(), None);
+}
+
 /// `publish` vacuums while holding the writer lock, so the lock row rides
 /// into the snapshot — where, to a downloader whose machine has a live
 /// process at the recycled pid, it is an active writer. The stamping pass

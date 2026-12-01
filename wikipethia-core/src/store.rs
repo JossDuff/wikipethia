@@ -1247,6 +1247,21 @@ impl Store {
         }
     }
 
+    /// When the last full `build`/`update` finished, in unix seconds — how
+    /// stale this corpus is. In the file rather than read off its mtime
+    /// because opening a corpus writes to it, and because a published corpus
+    /// should report its publisher's update, not the download.
+    ///
+    /// `None` for a corpus no full update has stamped yet, and for a value
+    /// that does not parse: "not recorded" is the honest reading of both.
+    pub fn updated_at(&self) -> Result<Option<u64>, CoreError> {
+        Ok(self.meta_get("updated.at")?.and_then(|at| at.parse().ok()))
+    }
+
+    pub fn set_updated_at(&self, unix_secs: u64) -> Result<(), CoreError> {
+        self.meta_set("updated.at", &unix_secs.to_string())
+    }
+
     /// Remove any writer-lock row from this database. For snapshots:
     /// `publish` vacuums while holding the lock — the fence against
     /// snapshotting a half-built corpus — so the committed row rides into
