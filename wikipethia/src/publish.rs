@@ -259,7 +259,7 @@ fn utc_today() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn civil_from_unix(secs: u64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_unix(secs: u64) -> (i64, u32, u32) {
     let days = (secs / 86_400) as i64;
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

@@ -133,7 +133,8 @@ enum Command {
         #[arg(long, env = "WIKIPETHIA_DB", default_value = "corpus.sqlite")]
         db: PathBuf,
     },
-    /// Report what this corpus holds and whether it is ready to serve.
+    /// Report what this corpus holds, when it was last updated, and whether
+    /// it is ready to serve.
     Status {
         /// Database file to inspect.
         #[arg(long, env = "WIKIPETHIA_DB", default_value = "corpus.sqlite")]
@@ -504,7 +505,29 @@ fn pipeline(run: Run, source: Option<&str>, db: &Path) -> anyhow::Result<()> {
     );
     synced.into_result()?;
     indexed?;
-    embedded
+    embedded?;
+    // Last, and only after every stage succeeded — still under the lock.
+    let store = Store::open(db).with_context(|| format!("opening {}", db.display()))?;
+    record_update(&store, source, unix_now())
+        .with_context(|| format!("recording the update time in {}", db.display()))
+}
+
+/// Stamp the corpus as brought up to date at `now` — the time `status`
+/// reports. Only a run over every source earns it: after `--source eips` every
+/// other source is exactly as stale as it was, and a line saying "updated
+/// just now" would be wrong about nearly all of the corpus.
+fn record_update(store: &Store, source: Option<&str>, now: u64) -> anyhow::Result<()> {
+    if source.is_none() {
+        store.set_updated_at(now)?;
+    }
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
 }
 
 /// What clone day costs, said once before it starts costing it.
@@ -763,6 +786,20 @@ fn status(db: &Path) -> anyhow::Result<()> {
         (Some(s), None) => format!("{} + WAL size unavailable", report::bytes(s)),
     };
     println!("corpus     {} ({size})", canonical.display());
+    // How stale the corpus is, which no count below can say. Recorded in the
+    // file by the last full build/update, so a downloaded corpus reports its
+    // publisher's update rather than the download. A clock behind the stamp
+    // reads as "just now", not as a negative age.
+    match store.updated_at()? {
+        Some(at) => println!(
+            "updated    {} ({})",
+            report::utc_minute(at),
+            report::ago(unix_now().saturating_sub(at))
+        ),
+        None => println!(
+            "updated    not recorded — the next full `wikipethia update` records it"
+        ),
+    }
     // Whether the stored vectors were made by the model this build queries
     // with. `hybrid_search` drops the vector arm silently on a dimension
     // mismatch, and a same-dimension different model is worse — it returns
@@ -1295,6 +1332,21 @@ mod tests {
         assert_eq!(loaded, SyncState::default());
         // A default state is not worth a row.
         assert_eq!(store.checkpoint("testforum").unwrap(), None);
+    }
+
+    #[test]
+    fn only_a_run_over_every_source_records_the_update_time() {
+        let store = Store::open_in_memory().unwrap();
+        // One source refreshed says nothing about the rest of the corpus.
+        record_update(&store, Some("eips"), 1_787_616_000).unwrap();
+        assert_eq!(store.updated_at().unwrap(), None);
+
+        record_update(&store, None, 1_787_616_000).unwrap();
+        assert_eq!(store.updated_at().unwrap(), Some(1_787_616_000));
+
+        // A later filtered run leaves the last full update's time standing.
+        record_update(&store, Some("eips"), 1_796_142_690).unwrap();
+        assert_eq!(store.updated_at().unwrap(), Some(1_787_616_000));
     }
 
     #[test]

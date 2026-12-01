@@ -70,7 +70,7 @@ a new user meets it.
 ```
 wikipethia build  [--source <id>]      # clone day: sync + index + embed
 wikipethia update [--source <id>]      # same three stages, incrementally
-wikipethia status                      # docs/vectors per source; READY or not
+wikipethia status                      # last full update, docs/vectors per source; READY or not
 wikipethia sync   [--source <id>] [--limit N] [--full] [--force] [--db <path>]
 wikipethia index  [--source <id>] [--force]
 wikipethia embed  [--force]
