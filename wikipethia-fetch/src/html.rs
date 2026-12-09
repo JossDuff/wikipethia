@@ -26,26 +26,47 @@ pub fn html_to_text_without(html: &str, drop: &[String]) -> String {
         .iter()
         .filter_map(|selector| Selector::parse(selector).ok())
         .collect();
-    let root = ["article", "main", "body"]
-        .iter()
-        .find_map(|sel| doc.select(&Selector::parse(sel).unwrap()).next());
     let mut out = String::new();
-    if let Some(root) = root {
+    if let Some(root) = article_root(&doc) {
         walk(root, &drop, &mut out);
     }
     collapse_blank_runs(&out)
 }
 
-/// The text of the first element matching a CSS selector, whitespace
-/// collapsed — a byline, for a feed that names no author itself. `None`
-/// when nothing matches or what matches is empty.
-pub fn first_text(html: &str, selector: &str) -> Option<String> {
+/// The element the article is read from: `<article>`, else `<main>`, else
+/// the body. One definition, so the text and the byline are looked for in
+/// the same place.
+fn article_root(doc: &Html) -> Option<ElementRef<'_>> {
+    ["article", "main", "body"]
+        .iter()
+        .find_map(|sel| doc.select(&Selector::parse(sel).unwrap()).next())
+}
+
+/// The article's authors, for a feed that names none itself: the text of
+/// every element matching a CSS selector, in page order, each name once,
+/// joined with ", ". `None` when nothing matches.
+///
+/// Every match, not the first. A co-authored article lists each author in
+/// its own element, and the block they sit in is usually one of the things
+/// dropped from the text — so an author this left out would appear nowhere
+/// in the document at all.
+///
+/// Looked for inside the article root only, so a site header or a "related
+/// posts" card above the article cannot supply the name. Elements the text
+/// extraction drops are deliberately NOT excluded here: the byline block is
+/// exactly where the names are.
+pub fn byline(html: &str, selector: &str) -> Option<String> {
     let selector = Selector::parse(selector).ok()?;
     let doc = Html::parse_document(html);
-    let element = doc.select(&selector).next()?;
-    let text = element.text().collect::<Vec<_>>().join(" ");
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!text.is_empty()).then_some(text)
+    let mut names: Vec<String> = Vec::new();
+    for element in article_root(&doc)?.select(&selector) {
+        let text = element.text().collect::<Vec<_>>().join(" ");
+        let name = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 /// Whether a manifest value is usable as a CSS selector: non-blank, and
@@ -72,9 +93,9 @@ fn walk(element: ElementRef, drop: &[Selector], out: &mut String) {
         }
         "pre" => {
             out.push_str("\n\n```\n");
-            for piece in element.text() {
-                out.push_str(piece);
-            }
+            // The same drop-aware gathering as a heading: a "Copy" button
+            // inside a code block is furniture, not code.
+            push_inline_text(element, drop, out);
             if !out.ends_with('\n') {
                 out.push('\n');
             }
@@ -190,15 +211,43 @@ mod tests {
             html_to_text_without(html, &drop),
             "# On engines\n\nThe engine weaves algebraic patterns."
         );
-        assert_eq!(first_text(html, ".name").as_deref(), Some("Ada Lovelace"));
-        assert_eq!(first_text(html, ".who").as_deref(), Some("Ada Lovelace @ada"));
-        assert_eq!(first_text(html, ".missing"), None);
+        assert_eq!(byline(html, ".name").as_deref(), Some("Ada Lovelace"));
+        assert_eq!(byline(html, ".who").as_deref(), Some("Ada Lovelace @ada"));
+        assert_eq!(byline(html, ".missing"), None);
 
         // A selector that does not parse drops nothing and reads nothing.
         assert_eq!(html_to_text_without(html, &["[[".to_string()]), untouched);
-        assert_eq!(first_text(html, "[["), None);
+        assert_eq!(byline(html, "[["), None);
         assert!(valid_selector(".name") && valid_selector("article > p.foot"));
         assert!(!valid_selector("[[") && !valid_selector("  "));
+    }
+
+    /// Every author, each once, and only from inside the article: the block
+    /// the names sit in is usually dropped from the text, so a co-author the
+    /// byline missed would be nowhere in the document.
+    #[test]
+    fn a_byline_names_every_author_once_and_only_from_the_article() {
+        let html = r##"<body>
+            <div class="card"><span class="name">Someone Else</span></div>
+            <article>
+              <div class="who"><span class="name">Ada Lovelace</span><span class="name">Charles  Babbage</span></div>
+              <p class="by"><a href="#a">Ada Lovelace</a>, <a href="#c">Charles Babbage</a> · 1843</p>
+              <p>Notes on the engine.</p>
+            </article></body>"##;
+        assert_eq!(byline(html, ".name").as_deref(), Some("Ada Lovelace, Charles Babbage"));
+        // Two layouts naming the same people are still two people.
+        assert_eq!(byline(html, ".name, .by a").as_deref(), Some("Ada Lovelace, Charles Babbage"));
+        // The names are read even though their block is dropped from the text.
+        let drop = [".who", ".by"].map(String::from);
+        assert_eq!(html_to_text_without(html, &drop), "Notes on the engine.");
+    }
+
+    #[test]
+    fn dropped_elements_are_left_out_of_code_blocks_too() {
+        let html = r#"<article><pre><button class="copy">Copy</button><code>let x = 1;</code></pre></article>"#;
+        assert!(html_to_text(html).contains("Copylet x = 1;"));
+        let text = html_to_text_without(html, &[".copy".to_string()]);
+        assert_eq!(text, "```\nlet x = 1;\n```");
     }
 
     #[test]

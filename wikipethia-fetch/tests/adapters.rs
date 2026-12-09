@@ -779,6 +779,95 @@ fn a_page_parses_into_one_citable_document() {
     assert!(doc.content.starts_with("This mandate was originally published"), "{}", doc.content);
 }
 
+/// The first characters of a text, for a failure message. By character: a
+/// byte slice of text that opens with "←" can land inside it and panic,
+/// replacing the assertion's message with one about char boundaries.
+fn head(text: &str, chars: usize) -> String {
+    text.chars().take(chars).collect()
+}
+
+/// What one site's pages carry inside `<article>` that is not the article.
+const FURNITURE: [&str; 7] =
+    [".crumb", ".xhead", ".xmeta", ".xfoot", ".backlink", ".byline", ".anchor"];
+
+fn furnished_feed_adapter(dir: &Path) -> FeedAdapter {
+    let mut adapter = feed_adapter(dir, "ethlabs", "https://ethlabs.org/writings/feed.xml");
+    adapter.author_selector = Some(".xname, .byline a".into());
+    adapter.drop_selectors = FURNITURE.map(String::from).to_vec();
+    adapter
+}
+
+fn post_wrapper(fixture: &str, author: Value) -> Value {
+    serde_json::json!({
+        "title": "T",
+        "url": "https://ethlabs.org/writings/x.html",
+        "published": "2026-09-17T00:00:00Z",
+        "author": author,
+        "html": fixture_text(fixture),
+    })
+}
+
+/// A co-authored article lists each author in its own element, inside the
+/// block that is dropped from the text. A byline that stopped at the first
+/// would leave the second in neither the author field nor the document.
+#[test]
+fn a_co_authored_page_names_every_author() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = furnished_feed_adapter(dir.path());
+    let doc = &adapter.parse(&post_wrapper("post_ethlabs_coauthored.html", Value::Null)).unwrap()[0];
+    assert_eq!(doc.author.as_deref(), Some("Barnabé Monnot, Binji"));
+    assert!(doc.content.starts_with("# It's time for a Faster Ethereum"), "{}", head(&doc.content, 120));
+    // The byline line as the page renders it. Its date alone is not
+    // furniture: the essay's own prose says "as of September 17, 2026".
+    for furniture in ["All writings", "@barnabemonnot", "@binji_x", "Binji · September 17, 2026"] {
+        assert!(!doc.content.contains(furniture), "{furniture:?} survived");
+    }
+
+    // The other layout this site uses: a plain byline paragraph, no block.
+    let doc = &adapter.parse(&post_wrapper("post_ethlabs_byline.html", Value::Null)).unwrap()[0];
+    assert_eq!(doc.author.as_deref(), Some("Ethlabs"));
+    assert_eq!(doc.content, "# Tracking the Glamsterdam discussion\n\nTldr:");
+}
+
+/// The feed's own author wins when it has one. An empty `<author/>` is not
+/// one: stored as "", it must not shadow the page's byline.
+#[test]
+fn a_blank_feed_author_falls_back_to_the_page_byline() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = furnished_feed_adapter(dir.path());
+    let parse = |author: Value| {
+        adapter.parse(&post_wrapper("post_ethlabs_byline.html", author)).unwrap()[0].author.clone()
+    };
+    assert_eq!(parse(serde_json::json!("Someone From The Feed")).as_deref(), Some("Someone From The Feed"));
+    assert_eq!(parse(serde_json::json!("")).as_deref(), Some("Ethlabs"));
+    assert_eq!(parse(serde_json::json!("  ")).as_deref(), Some("Ethlabs"));
+}
+
+/// A drop selector that matches the article itself empties every document
+/// of the source. That must be an error, not a quiet "no article text":
+/// the index reads a skipped document as removed and would unindex them
+/// all, for one wrong word in the manifest.
+#[test]
+fn a_drop_selector_that_empties_the_article_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut adapter = furnished_feed_adapter(dir.path());
+    adapter.drop_selectors.push("article".into());
+    let err = adapter
+        .parse(&post_wrapper("post_ethlabs_coauthored.html", Value::Null))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("remove the whole article"), "{err}");
+
+    // A page with no article text to begin with is still only skipped.
+    adapter.drop_selectors.clear();
+    let empty = serde_json::json!({
+        "title": "T", "url": "https://ethlabs.org/writings/x.html",
+        "published": "2026-09-17T00:00:00Z", "author": null,
+        "html": "<html><body><article></article></body></html>",
+    });
+    assert!(adapter.parse(&empty).unwrap().is_empty());
+}
+
 /// A feed whose items name no author, and whose pages keep their furniture
 /// inside `<article>` as ordinary paragraphs: a breadcrumb, a byline block,
 /// a "published as" line, a link back to the original. The manifest says
@@ -803,13 +892,12 @@ fn a_feed_page_gives_up_its_byline_and_loses_its_furniture() {
     // As any feed is parsed today: no author, and the furniture is text.
     let plain = &adapter.parse_file(&raw).unwrap()[0];
     assert_eq!(plain.author, None);
-    assert!(plain.content.starts_with("← All writings"), "{}", &plain.content[..80]);
+    assert!(plain.content.starts_with("← All writings"), "{}", head(&plain.content, 80));
     assert!(plain.content.contains("Read the original on X"));
 
     // With the two settings, applied to the same file on disk — no refetch.
-    adapter.author_selector = Some(".xname".into());
-    adapter.drop_selectors =
-        [".crumb", ".xhead", ".xmeta", ".xfoot", ".backlink", ".anchor"].map(String::from).to_vec();
+    adapter.author_selector = Some(".xname, .byline a".into());
+    adapter.drop_selectors = FURNITURE.map(String::from).to_vec();
     let doc = &adapter.parse_file(&raw).unwrap()[0];
     assert_eq!(doc.id, "ethlabs/updates/week-24");
     assert_eq!(doc.url, "https://ethlabs.org/updates/week-24.html");
@@ -821,10 +909,10 @@ fn a_feed_page_gives_up_its_byline_and_loses_its_furniture() {
             "# A recap of this week (century?) in cryptography. Ethlabs Week 24.\n\nHere is (almost) everything"
         ),
         "{}",
-        &doc.content[..160]
+        head(&doc.content, 160)
     );
     assert!(doc.content.contains("\n\n## Previously, on planet Earth\n\n"), "heading anchors are furniture too");
-    assert!(doc.content.ends_with("All hands on deck.\n\npqai27."), "{}", &doc.content[doc.content.len() - 80..]);
+    assert!(doc.content.ends_with("All hands on deck.\n\npqai27."), "{}", doc.content);
     // The byline block renders as "Binji@binji_x". The handle on its own is
     // not furniture: this article embeds one of the author's own posts.
     assert!(plain.content.contains("Binji@binji_x"));

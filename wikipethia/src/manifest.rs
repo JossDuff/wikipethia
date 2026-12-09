@@ -910,6 +910,48 @@ mod tests {
         assert!(on_repo.contains("feed-only"), "{on_repo}");
     }
 
+    /// The manifest that ships, read by the code that ships. A setting this
+    /// binary does not know fails here rather than at the next `update`.
+    #[test]
+    fn the_committed_manifest_parses() {
+        let manifest = Manifest::parse(include_str!("../../sources.toml")).unwrap();
+        for source in &manifest.sources {
+            let _ = adapter_for(source);
+        }
+    }
+
+    /// The selectors in the committed entry, against the three page layouts
+    /// that site uses — not copies of them in a test, which would go on
+    /// passing after the manifest changed.
+    #[test]
+    fn the_committed_feed_selectors_find_every_byline() {
+        let manifest = Manifest::parse(include_str!("../../sources.toml")).unwrap();
+        let source = manifest.sources.iter().find(|s| s.id == "ethlabs").unwrap();
+        let adapter = adapter_for(source);
+        let parse = |html: &str| {
+            let wrapper = serde_json::json!({
+                "title": "T", "url": "https://ethlabs.org/writings/x.html",
+                "published": "2026-09-17T00:00:00Z", "author": null, "html": html,
+            });
+            adapter.parse(&wrapper).unwrap().remove(0)
+        };
+        for (html, author) in [
+            (include_str!("../../wikipethia-fetch/tests/fixtures/post_ethlabs.html"), "Binji"),
+            (
+                include_str!("../../wikipethia-fetch/tests/fixtures/post_ethlabs_coauthored.html"),
+                "Barnabé Monnot, Binji",
+            ),
+            (include_str!("../../wikipethia-fetch/tests/fixtures/post_ethlabs_byline.html"), "Ethlabs"),
+        ] {
+            let doc = parse(html);
+            assert_eq!(doc.author.as_deref(), Some(author));
+            assert!(doc.content.starts_with("# "), "starts at the title: {:?}", doc.content);
+            for furniture in ["All writings", "Read the original", "published as"] {
+                assert!(!doc.content.contains(furniture), "{furniture:?} survived for {author}");
+            }
+        }
+    }
+
     const ARCHIVE: &str = r#"
         [[sources]]
         id = "ethrnd"
