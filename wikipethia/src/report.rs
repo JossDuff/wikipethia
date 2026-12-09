@@ -66,6 +66,31 @@ pub fn hms(elapsed: Duration) -> String {
     }
 }
 
+/// `2026-12-01 16:56 UTC` for a unix timestamp. UTC, like the release tags:
+/// local time needs a timezone database, and a calendar dependency for one
+/// line of `status` is not worth it.
+pub fn utc_minute(unix_secs: u64) -> String {
+    let (year, month, day) = crate::publish::civil_from_unix(unix_secs);
+    let of_day = unix_secs % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        of_day / 3600,
+        (of_day % 3600) / 60
+    )
+}
+
+/// `2 hours ago`, `7 days ago`. The age is what a UTC timestamp makes the
+/// reader work out, so it is said beside it.
+pub fn ago(elapsed_secs: u64) -> String {
+    let (n, unit) = match elapsed_secs {
+        0..60 => return "just now".into(),
+        60..3600 => (elapsed_secs / 60, "minute"),
+        3600..86_400 => (elapsed_secs / 3600, "hour"),
+        _ => (elapsed_secs / 86_400, "day"),
+    };
+    format!("{n} {unit}{} ago", plural(n as usize))
+}
+
 /// An aligned two-column table of per-source rows, sized once from the
 /// manifest so every stage's rows line up with every other stage's.
 pub struct Table {
@@ -212,6 +237,27 @@ mod tests {
     #[test]
     fn one_page_is_singular() {
         assert_eq!(describe_sync(&stats(0, 0, 4, 1)), "1 page walked, up to date");
+    }
+
+    #[test]
+    fn timestamps_print_as_utc_to_the_minute() {
+        assert_eq!(utc_minute(0), "1970-01-01 00:00 UTC");
+        // Midnight, and the last minute of the same day.
+        assert_eq!(utc_minute(1_787_616_000), "2026-08-25 00:00 UTC");
+        assert_eq!(utc_minute(1_787_616_000 + 86_399), "2026-08-25 23:59 UTC");
+        assert_eq!(utc_minute(1_709_164_800 + 16 * 3600 + 56 * 60), "2024-02-29 16:56 UTC");
+    }
+
+    #[test]
+    fn ages_use_the_largest_whole_unit() {
+        assert_eq!(ago(0), "just now");
+        assert_eq!(ago(59), "just now");
+        assert_eq!(ago(60), "1 minute ago");
+        assert_eq!(ago(3599), "59 minutes ago");
+        assert_eq!(ago(3600), "1 hour ago");
+        assert_eq!(ago(2 * 3600 + 1800), "2 hours ago");
+        assert_eq!(ago(86_400), "1 day ago");
+        assert_eq!(ago(7 * 86_400 + 5), "7 days ago");
     }
 
     #[test]

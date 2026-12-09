@@ -10,7 +10,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
-use wikipethia_fetch::{Adapter, DiscourseAdapter, FeedAdapter, PageAdapter, RepoAdapter};
+use wikipethia_fetch::{
+    Adapter, DiscordArchiveAdapter, DiscourseAdapter, FeedAdapter, PageAdapter, RepoAdapter,
+};
 use serde::Deserialize;
 
 #[derive(Deserialize, Debug)]
@@ -48,6 +50,7 @@ pub enum Kind {
     Repo,
     Feed,
     Page,
+    DiscordArchive,
 }
 
 impl Kind {
@@ -57,6 +60,7 @@ impl Kind {
             Kind::Repo => "repo",
             Kind::Feed => "feed",
             Kind::Page => "page",
+            Kind::DiscordArchive => "discord_archive",
         }
     }
 
@@ -64,8 +68,13 @@ impl Kind {
     /// per-host politeness rule is enforced by host-uniqueness for these;
     /// repo sources make a bounded handful of requests and are exempt, and
     /// a page makes exactly one.
+    ///
+    /// A Discord archive crawls: its first sync is a request per day file,
+    /// thousands of them — against raw.githubusercontent.com, not the
+    /// github.com of its `url`, which is why the host checks ask
+    /// [`Source::request_host`] rather than reading the URL.
     fn crawls(self) -> bool {
-        matches!(self, Kind::Discourse | Kind::Feed)
+        matches!(self, Kind::Discourse | Kind::Feed | Kind::DiscordArchive)
     }
 }
 
@@ -86,6 +95,21 @@ pub struct Source {
 }
 
 impl Source {
+    /// The host this source's rate-limited requests actually land on — what
+    /// the one-request-per-second-per-host checks must compare.
+    ///
+    /// For every kind but one that is the host of `url`. A Discord archive
+    /// is declared by its github.com repository but fetches its files from
+    /// raw.githubusercontent.com; judged by its `url`, a page hosted there
+    /// would pass the "only source on its host" rule while sharing a host
+    /// with a crawl of thousands of requests.
+    fn request_host(&self) -> &str {
+        match self.kind {
+            Kind::DiscordArchive => "raw.githubusercontent.com",
+            _ => host(&self.url),
+        }
+    }
+
     /// The URL to show a reader for this source: where its documents live,
     /// not necessarily what is fetched. They differ for a page, whose `url`
     /// is a raw Markdown file and whose `doc_url` is the page people cite.
@@ -113,6 +137,12 @@ pub enum SourceSpec {
         /// `YYYY-MM-DD`, validated.
         published: String,
         author: Option<String>,
+    },
+    DiscordArchive {
+        branch: String,
+        /// Channel directories at the repository root — `paths` in the
+        /// manifest. Never empty.
+        channels: Vec<String>,
     },
 }
 
@@ -149,7 +179,7 @@ impl Manifest {
             if source.kind.crawls()
                 && sources
                     .iter()
-                    .any(|s| s.kind.crawls() && host(&s.url) == host(&source.url))
+                    .any(|s| s.kind.crawls() && s.request_host() == source.request_host())
             {
                 bail!(
                     "sources.toml: {:?} shares a host with an earlier crawling source — \
@@ -165,7 +195,7 @@ impl Manifest {
             // the rule has no "only once" clause.
             let meets_a_page = |a: &Source, b: &Source| {
                 (a.kind == Kind::Page && (b.kind == Kind::Page || b.kind.crawls()))
-                    && host(&a.url) == host(&b.url)
+                    && a.request_host() == b.request_host()
             };
             if let Some(other) = sources
                 .iter()
@@ -233,14 +263,14 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
 
     let spec = match raw.kind {
         Kind::Page => {
-            for (name, set) in [
-                ("branch", raw.branch.is_some()),
-                ("paths", raw.paths.is_some()),
-                ("file_types", raw.file_types.is_some()),
+            for (name, owner, set) in [
+                ("branch", "repo- and discord_archive-only", raw.branch.is_some()),
+                ("paths", "repo- and discord_archive-only", raw.paths.is_some()),
+                ("file_types", "repo-only", raw.file_types.is_some()),
             ] {
                 if set {
                     bail!(
-                        "sources.toml: `{name}` is a repo-only field, but {:?} is kind \"page\"",
+                        "sources.toml: `{name}` is a {owner} field, but {:?} is kind \"page\"",
                         raw.id
                     );
                 }
@@ -367,10 +397,69 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
                 file_types,
             }
         }
+        Kind::DiscordArchive => {
+            for (name, owner, set) in [
+                ("doc_url", "repo- and page-only", raw.doc_url.is_some()),
+                ("file_types", "repo-only", raw.file_types.is_some()),
+                ("published", "page-only", raw.published.is_some()),
+                ("author", "page-only", raw.author.is_some()),
+            ] {
+                if set {
+                    bail!(
+                        "sources.toml: `{name}` is a {owner} field, but {:?} is kind \
+                         \"discord_archive\" — its URLs and dates come from the archive's \
+                         own layout",
+                        raw.id
+                    );
+                }
+            }
+            let branch = raw.branch.clone().ok_or_else(|| {
+                anyhow::anyhow!("sources.toml: discord_archive {:?} needs `branch`", raw.id)
+            })?;
+            // No "default" here: every document's URL names the branch, and
+            // HEAD is not something this kind resolves.
+            if branch.trim().is_empty() || branch == wikipethia_fetch::TRACK_DEFAULT {
+                bail!(
+                    "sources.toml: `branch` for discord_archive {:?} must name a branch, \
+                     got {branch:?}",
+                    raw.id
+                );
+            }
+            let channels = raw.paths.clone().filter(|p| !p.is_empty()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "sources.toml: discord_archive {:?} needs non-empty `paths` — the \
+                     channel directories to ingest",
+                    raw.id
+                )
+            })?;
+            for channel in &channels {
+                // A channel is one directory at the repository root, and its
+                // name becomes a directory under data/ and a file under
+                // state/. A slash or a dot-name would escape both.
+                if channel.is_empty()
+                    || channel.contains(['/', '\\'])
+                    || matches!(channel.as_str(), "." | "..")
+                {
+                    bail!(
+                        "sources.toml: paths entry {channel:?} for {:?} must be a single \
+                         channel directory name, as it appears at the archive's root",
+                        raw.id
+                    );
+                }
+            }
+            if let Some(dup) = channels
+                .iter()
+                .enumerate()
+                .find_map(|(i, c)| channels[..i].contains(c).then_some(c))
+            {
+                bail!("sources.toml: {:?} lists channel {dup:?} twice", raw.id);
+            }
+            SourceSpec::DiscordArchive { branch, channels }
+        }
         kind => {
             for (name, owner, set) in [
-                ("branch", "repo-only", raw.branch.is_some()),
-                ("paths", "repo-only", raw.paths.is_some()),
+                ("branch", "repo- and discord_archive-only", raw.branch.is_some()),
+                ("paths", "repo- and discord_archive-only", raw.paths.is_some()),
                 ("doc_url", "repo- and page-only", raw.doc_url.is_some()),
                 ("file_types", "repo-only", raw.file_types.is_some()),
                 ("published", "page-only", raw.published.is_some()),
@@ -387,7 +476,7 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
             match kind {
                 Kind::Discourse => SourceSpec::Discourse,
                 Kind::Feed => SourceSpec::Feed,
-                Kind::Repo | Kind::Page => unreachable!(),
+                Kind::Repo | Kind::Page | Kind::DiscordArchive => unreachable!(),
             }
         }
     };
@@ -466,6 +555,13 @@ pub fn adapter_for(source: &Source) -> Box<dyn Adapter> {
             doc_url: doc_url.clone(),
             published: published.clone(),
             author: author.clone(),
+            data_dir,
+        }),
+        SourceSpec::DiscordArchive { branch, channels } => Box::new(DiscordArchiveAdapter {
+            source_id: source.id.clone(),
+            repo_url: source.url.clone(),
+            branch: branch.clone(),
+            channels: channels.clone(),
             data_dir,
         }),
     }
@@ -599,12 +695,17 @@ mod tests {
         // Unknown kind.
         assert!(Manifest::parse(&GOOD.replace("\"feed\"", "\"rss\"")).is_err());
 
-        // Repo-only field on a discourse source.
+        // A field a discourse source has no use for.
         let stray = GOOD.replace(
             "url = \"https://ethresear.ch\"",
             "url = \"https://ethresear.ch\"\nbranch = \"main\"",
         );
-        assert!(Manifest::parse(&stray).unwrap_err().to_string().contains("repo-only"));
+        assert!(
+            Manifest::parse(&stray)
+                .unwrap_err()
+                .to_string()
+                .contains("repo- and discord_archive-only")
+        );
 
         // Repo missing its fields.
         let no_branch = GOOD.replace("branch = \"master\"\n        paths = [\"EIPS\"]", "paths = [\"EIPS\"]");
@@ -675,7 +776,7 @@ mod tests {
         }
 
         let stray = err(PAGE.replace("tier = ", "branch = \"main\"\n        tier = "));
-        assert!(stray.contains("repo-only"), "{stray}");
+        assert!(stray.contains("repo- and discord_archive-only"), "{stray}");
         // And the page's own fields mean nothing to the other kinds.
         let on_feed = err(GOOD.replace(
             "url = \"https://vitalik.eth.limo/feed.xml\"",
@@ -716,6 +817,93 @@ mod tests {
 
         // A page beside sources on other hosts, repos included, is fine.
         assert_eq!(Manifest::parse(&format!("{GOOD}{PAGE}")).unwrap().sources.len(), 6);
+    }
+
+    const ARCHIVE: &str = r#"
+        [[sources]]
+        id = "ethrnd"
+        kind = "discord_archive"
+        url = "https://github.com/ethereum/eth-rnd-archive"
+        branch = "master"
+        paths = ["pq-el", "pq-cl"]
+        tier = "chat"
+    "#;
+
+    #[test]
+    fn a_discord_archive_parses_and_builds_its_adapter() {
+        let manifest = Manifest::parse(ARCHIVE).unwrap();
+        let source = &manifest.sources[0];
+        assert_eq!(source.kind, Kind::DiscordArchive);
+        let SourceSpec::DiscordArchive { branch, channels } = &source.spec else {
+            panic!("not a discord archive: {:?}", source.spec);
+        };
+        assert_eq!(branch, "master");
+        assert_eq!(channels, &["pq-el", "pq-cl"]);
+        let _ = adapter_for(source);
+        assert_eq!(source.public_url(), "https://github.com/ethereum/eth-rnd-archive");
+        // A request per day file is a crawl. It still sits beside the repo
+        // sources on github.com, which are exempt from the host rule.
+        assert!(Kind::DiscordArchive.crawls());
+        assert_eq!(Manifest::parse(&format!("{GOOD}{ARCHIVE}")).unwrap().sources.len(), 6);
+    }
+
+    /// The archive is declared at github.com and crawled at
+    /// raw.githubusercontent.com. The host rule has to be about the second.
+    #[test]
+    fn a_discord_archive_claims_the_host_it_actually_crawls() {
+        let err = |text: String| Manifest::parse(&text).unwrap_err().to_string();
+        let raw_page = PAGE.replace(
+            "https://ethereum.org/content/foundation/mandate/index.md",
+            "https://raw.githubusercontent.com/ethereum/ethereum-org-website/dev/mandate.md",
+        );
+        // Alone, such a page is fine; beside the archive, in either order, it is not.
+        assert!(Manifest::parse(&raw_page).is_ok());
+        let msg = err(format!("{ARCHIVE}{raw_page}"));
+        assert!(msg.contains("same host"), "{msg}");
+        let msg = err(format!("{raw_page}{ARCHIVE}"));
+        assert!(msg.contains("same host"), "{msg}");
+        // A page on github.com itself does not meet the crawl.
+        let github_page = PAGE.replace(
+            "https://ethereum.org/content/foundation/mandate/index.md",
+            "https://github.com/ethereum/pm/blob/master/README.md",
+        );
+        assert!(Manifest::parse(&format!("{ARCHIVE}{github_page}")).is_ok());
+
+        // Two archives would be two crawls of one host.
+        let second = ARCHIVE
+            .replace("\"ethrnd\"", "\"other\"")
+            .replace("eth-rnd-archive", "another-archive");
+        let msg = err(format!("{ARCHIVE}{second}"));
+        assert!(msg.contains("shares a host"), "{msg}");
+    }
+
+    /// `paths` means channel directories here, and each name becomes a
+    /// directory under data/ — so it has to be exactly one path segment.
+    #[test]
+    fn a_discord_archive_must_name_its_branch_and_its_channels() {
+        let err = |text: String| Manifest::parse(&text).unwrap_err().to_string();
+
+        let no_branch = err(ARCHIVE.replace("branch = \"master\"", ""));
+        assert!(no_branch.contains("needs `branch`"), "{no_branch}");
+        // Every document's URL names the branch; HEAD is not resolved here.
+        let tracking = err(ARCHIVE.replace("\"master\"", "\"default\""));
+        assert!(tracking.contains("must name a branch"), "{tracking}");
+
+        let channels = "paths = [\"pq-el\", \"pq-cl\"]";
+        let none = err(ARCHIVE.replace(channels, "paths = []"));
+        assert!(none.contains("non-empty `paths`"), "{none}");
+        for bad in ["pq-el/_threads", "..", ""] {
+            let msg = err(ARCHIVE.replace(channels, &format!("paths = [{bad:?}]")));
+            assert!(msg.contains("single channel directory"), "{bad}: {msg}");
+        }
+        let twice = err(ARCHIVE.replace(channels, "paths = [\"pq-el\", \"pq-el\"]"));
+        assert!(twice.contains("twice"), "{twice}");
+
+        // Its URLs and dates come from the archive's layout, not the manifest.
+        let doc_url = err(ARCHIVE.replace("tier = ", "doc_url = \"https://x.org/{path}\"\n        tier = "));
+        assert!(doc_url.contains("repo- and page-only"), "{doc_url}");
+        let dated = err(ARCHIVE.replace("tier = ", "published = \"2026-12-09\"\n        tier = "));
+        assert!(dated.contains("page-only"), "{dated}");
     }
 
     #[test]

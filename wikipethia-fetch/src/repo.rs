@@ -96,7 +96,7 @@ fn commits_atom_url(repo_url: &str, branch: &str, relpath: &str) -> String {
 ///
 /// Not [`commits_atom_url`] with an empty path: that yields `commits/HEAD/.atom`,
 /// which is a different (and wrong) URL.
-fn branch_atom_url(repo_url: &str, branch: &str) -> String {
+pub(crate) fn branch_atom_url(repo_url: &str, branch: &str) -> String {
     format!("{repo_url}/commits/{}.atom", git_ref(branch))
 }
 
@@ -111,7 +111,7 @@ fn branch_atom_url(repo_url: &str, branch: &str) -> String {
 /// non-2xx that is neither 429 nor 5xx as fatal, so a 304 would abort the
 /// sync, and response headers cannot escape the client anyway — an ETag has
 /// nowhere to surface. Comparing a value from the body sidesteps both.
-fn head_sha(atom: &str) -> Option<String> {
+pub(crate) fn head_sha(atom: &str) -> Option<String> {
     let entry = xml::blocks(atom, "entry").into_iter().next()?;
     let id = xml::tag_text(entry, "id")?;
     let sha = id.rsplit_once("Grit::Commit/")?.1.trim().to_string();
@@ -122,7 +122,7 @@ fn head_sha(atom: &str) -> Option<String> {
 /// separators intact. ethereum/pm has real filenames like
 /// `Meeting 1&2.md` and directories like `(e)PBS` — unencoded, those are
 /// rejected outright as invalid URI characters.
-fn percent_encode_path(path: &str) -> String {
+pub(crate) fn percent_encode_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {
         match byte {
@@ -136,7 +136,7 @@ fn percent_encode_path(path: &str) -> String {
 }
 
 /// "https://api.github.com/repos/{owner}/{repo}" — for the branch-drift check.
-fn repo_api_url(repo_url: &str) -> String {
+pub(crate) fn repo_api_url(repo_url: &str) -> String {
     let ownerrepo = repo_url
         .trim_start_matches("https://github.com/")
         .trim_end_matches('/');
@@ -358,7 +358,7 @@ impl RepoAdapter {
 }
 
 /// The first seven characters, the length git itself abbreviates to.
-fn short_sha(sha: &str) -> &str {
+pub(crate) fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 

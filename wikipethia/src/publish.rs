@@ -46,7 +46,13 @@ pub fn run(cfg: &Config) -> anyhow::Result<()> {
     // the expensive way against a checkpoint-less snapshot. Repos and feeds
     // are exempt: their refetch cost is mirror-driven, not checkpoint-driven.
     // (This is also why publish runs from the clone: it reads sources.toml.)
-    for source in Manifest::load()?.sources.iter().filter(|s| s.kind == Kind::Discourse) {
+    // A Discord archive is on the forums' side of that line: a request per
+    // file, and a checkpoint that says which files the documents reflect.
+    for source in Manifest::load()?
+        .sources
+        .iter()
+        .filter(|s| matches!(s.kind, Kind::Discourse | Kind::DiscordArchive))
+    {
         if store.checkpoint(&source.id)?.is_none() {
             bail!(
                 "no sync checkpoint recorded for {} — run `wikipethia update` once before \
@@ -259,7 +265,7 @@ fn utc_today() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn civil_from_unix(secs: u64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_unix(secs: u64) -> (i64, u32, u32) {
     let days = (secs / 86_400) as i64;
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

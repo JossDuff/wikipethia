@@ -116,6 +116,18 @@ pub const ABSENT_TERM_CHARS: usize = 60;
 /// arm, and a wrong guess ("probably unrelated") was measured sending an
 /// agent away from the right documents after a one-letter typo.
 pub fn absent_notice(unmatched: &[UnmatchedTerm]) -> Option<String> {
+    absent_notice_for(unmatched, "the corpus", "indexed document")
+}
+
+/// [`absent_notice`] for a search that looked at only part of the corpus,
+/// worded for where it looked. search_chat probes the chat sources alone: a
+/// word missing there may well be in a forum post or an EIP, and "the corpus
+/// does not hold it" would then be false.
+pub fn absent_notice_for(
+    unmatched: &[UnmatchedTerm],
+    place: &str,
+    document: &str,
+) -> Option<String> {
     // The query is echoed into text a model reads, so it is escaped the way
     // the header's `{:?}` escapes it: no raw control characters, and a quote
     // inside a term cannot close the quotes around it.
@@ -169,19 +181,19 @@ pub fn absent_notice(unmatched: &[UnmatchedTerm]) -> Option<String> {
             ("these as whole words", "one", "they are", "them")
         };
         lines.push(format!(
-            "Not in the corpus: {} — no indexed document contains {this} ({one} can \
+            "Not in {place}: {} — no {document} contains {this} ({one} can \
              still sit inside a longer token, such as a 0x-prefixed literal). Check \
-             the spelling or the identifier's real name; if {it_is} right, the corpus \
+             the spelling or the identifier's real name; if {it_is} right, {place} \
              does not hold {it} as written.",
             list(&words)
         ));
     }
     if !sequences.is_empty() {
         lines.push(format!(
-            "No exact match: {} — every word occurs in the corpus, but not together \
+            "No exact match: {} — every word occurs in {place}, but not together \
              in this order. Search the words separately. Matching is per passage of \
              raw Markdown, so a phrase split by a link or a section break can be \
-             missed; otherwise no indexed document uses this exact wording.",
+             missed; otherwise no {document} uses this exact wording.",
             list(&sequences)
         ));
     }

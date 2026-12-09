@@ -3,7 +3,7 @@
 //! keyword buckets so "car" and "automobile" land on the same axis.
 
 use wikipethia_core::store::{ChunkToEmbed, EmbeddedChunk};
-use wikipethia_core::{CoreError, Document, Embedder, Store};
+use wikipethia_core::{CoreError, Document, Embedder, SearchFilter, Store};
 use serde_json::Map;
 
 /// Maps each text onto four axes by keyword occurrence, then normalizes.
@@ -333,7 +333,7 @@ fn similar_docs_finds_semantic_neighbors_without_word_overlap() {
 
     // test/c is all "car"; test/b shares the axis via "automobile"/"vehicle"
     // with zero word overlap; test/d (rockets) is off-axis.
-    let hits = store.similar_docs("test/c", 10).unwrap().unwrap();
+    let hits = store.similar_docs("test/c", 10, &[]).unwrap().unwrap();
     let ids: Vec<&str> = hits.iter().map(|h| h.doc_id.as_str()).collect();
     assert!(!ids.contains(&"test/c"), "must exclude itself: {ids:?}");
     let b = ids.iter().position(|id| *id == "test/b").expect("test/b");
@@ -347,25 +347,25 @@ fn similar_docs_finds_semantic_neighbors_without_word_overlap() {
     assert!(hits.iter().all(|h| h.score.is_finite()));
 
     // Limit respected.
-    assert!(store.similar_docs("test/c", 1).unwrap().unwrap().len() <= 1);
+    assert!(store.similar_docs("test/c", 1, &[]).unwrap().unwrap().len() <= 1);
 }
 
 #[test]
 fn similar_docs_is_none_outside_the_vector_space() {
     let mut store = seeded_store();
     // No embedding space at all.
-    assert!(store.similar_docs("test/c", 5).unwrap().is_none());
+    assert!(store.similar_docs("test/c", 5, &[]).unwrap().is_none());
 
     embed_all(&mut store, &FakeEmbedder);
     // Unknown document.
-    assert!(store.similar_docs("test/nope", 5).unwrap().is_none());
+    assert!(store.similar_docs("test/nope", 5, &[]).unwrap().is_none());
     // A doc whose only chunk is below the embed floor.
     store
         .upsert(&[doc("test/short", "Stub", "Great post! +1")])
         .unwrap();
-    assert!(store.similar_docs("test/short", 5).unwrap().is_none());
+    assert!(store.similar_docs("test/short", 5, &[]).unwrap().is_none());
     // Limit zero.
-    assert!(store.similar_docs("test/c", 0).unwrap().is_none());
+    assert!(store.similar_docs("test/c", 0, &[]).unwrap().is_none());
 }
 
 #[test]
@@ -377,14 +377,14 @@ fn hybrid_scope_binds_both_arms() {
     // test/b is reachable only through the vector arm for "car"; a scope
     // to it must still find it (vector arm respects scope) and nothing else.
     let hits = store
-        .hybrid_search_scoped("car", Some(&query_vec), Some("test/b"), 10)
+        .hybrid_search_scoped("car", Some(&query_vec), SearchFilter::scoped("test/b"), 10)
         .unwrap();
     let ids: Vec<&str> = hits.iter().map(|h| h.doc_id.as_str()).collect();
     assert_eq!(ids, ["test/b"], "got {ids:?}");
 
     // A scope matching nothing is empty, not an error.
     assert!(store
-        .hybrid_search_scoped("car", Some(&query_vec), Some("nosuch"), 10)
+        .hybrid_search_scoped("car", Some(&query_vec), SearchFilter::scoped("nosuch"), 10)
         .unwrap()
         .is_empty());
 
@@ -426,7 +426,7 @@ fn opening_a_v2_database_migrates_to_current() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, wikipethia_core::SCHEMA_VERSION);
     }
     // v4 additions arrived.
     assert_eq!(store.source_tier("anything").unwrap(), None);
@@ -471,4 +471,74 @@ fn vacuum_into_captures_a_live_corpus_wal_and_all() {
     let query_vec = FakeEmbedder.embed_query("automobile").unwrap();
     let hits = copy.hybrid_search("automobile", Some(&query_vec), 10).unwrap();
     assert!(hits.iter().any(|h| h.doc_id == "test/wexlurb"));
+}
+
+/// 120 days of chat about cars, each exactly on the query's axis, and one
+/// canonical document that is slightly off it and shares no word with the
+/// query — so it is reachable through the vector arm alone.
+fn store_drowned_in_chat() -> Store {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut docs: Vec<Document> = (0..120)
+        .map(|day| {
+            let mut chat = doc(
+                &format!("chat/day-{day}"),
+                &format!("#cars — day {day}"),
+                &format!("car {}", "automobile vehicle ".repeat(12)),
+            );
+            chat.source = "chat".to_string();
+            chat
+        })
+        .collect();
+    let mut canon = doc(
+        "canon/spec",
+        "The vehicle specification",
+        &format!("fruit {}", "automobile vehicle ".repeat(12)),
+    );
+    canon.source = "canon".to_string();
+    docs.push(canon);
+    store.upsert(&docs).unwrap();
+    embed_all(&mut store, &FakeEmbedder);
+    store
+}
+
+/// The vector arm cuts to its nearest neighbours and filters afterwards. An
+/// excluded source that sits closer to the query than everything else fills
+/// that cut, and without a deeper one nothing would be left to return.
+#[test]
+fn an_excluded_source_cannot_crowd_out_the_vector_arm() {
+    let store = store_drowned_in_chat();
+    let query_vec = FakeEmbedder.embed_query("car").unwrap();
+    let ids = |hits: Vec<wikipethia_core::SearchHit>| -> Vec<String> {
+        hits.into_iter().map(|hit| hit.doc_id).collect()
+    };
+
+    // Unfiltered: both arms are full of chat, and the one canonical
+    // document never makes either candidate pool.
+    let unfiltered = ids(store.hybrid_search("car", Some(&query_vec), 50).unwrap());
+    assert!(!unfiltered.is_empty());
+    assert!(unfiltered.iter().all(|id| id.starts_with("chat/")), "{unfiltered:?}");
+
+    let exclude = vec!["chat".to_string()];
+    let kept = ids(store
+        .hybrid_search_scoped("car", Some(&query_vec), SearchFilter::excluding(&exclude), 10)
+        .unwrap());
+    assert_eq!(kept, ["canon/spec"]);
+}
+
+/// From a day of chat, with chat excluded: what the rest of the corpus holds
+/// on the same subject. The reference document may be in an excluded source;
+/// its neighbours may not.
+#[test]
+fn similar_docs_skips_excluded_sources() {
+    let store = store_drowned_in_chat();
+    let ids = |hits: Vec<wikipethia_core::SearchHit>| -> Vec<String> {
+        hits.into_iter().map(|hit| hit.doc_id).collect()
+    };
+
+    let unfiltered = ids(store.similar_docs("chat/day-0", 5, &[]).unwrap().unwrap());
+    assert!(unfiltered.iter().all(|id| id.starts_with("chat/")), "{unfiltered:?}");
+
+    let exclude = vec!["chat".to_string()];
+    let kept = ids(store.similar_docs("chat/day-0", 5, &exclude).unwrap().unwrap());
+    assert_eq!(kept, ["canon/spec"]);
 }

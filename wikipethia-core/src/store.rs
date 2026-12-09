@@ -15,13 +15,23 @@ use crate::error::CoreError;
 /// v2 added `chunks` and the FTS5 index; opening a v1 file backfills them.
 /// v3 added the `meta` table. v4 added `sources` (tier lookups) and the
 /// documents indexes — all IF NOT EXISTS, so v3→v4 migration is free.
+///
+/// v5 changed no table. It marks a change in what a corpus may *contain*:
+/// sources of tier "chat", which a binary must keep out of ordinary search
+/// (see [`SearchFilter`]). A binary older than that knows nothing of the
+/// rule and would rank thousands of chat transcripts against EIPs and
+/// specs, so it must not be handed such a corpus — and refusing a newer
+/// version is the one thing every older binary already does. The hosted
+/// box's pull script relies on exactly that refusal to keep serving its
+/// previous snapshot until the binary is upgraded. v4→v5 is free.
+///
 /// The vector table `chunks_vec` is deliberately NOT part of the schema —
 /// its dimension belongs to the embedding model, so
 /// [`Store::ensure_embedding_space`] creates it lazily.
 ///
 /// Public so `publish` can put it in release notes: a downloader comparing
 /// a release against their binary needs both numbers.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// The `meta` key/value table, kept out of [`SCHEMA`] because [`WriterLock`]
 /// needs it before a [`Store`] has necessarily opened the file — on clone day
@@ -156,6 +166,57 @@ pub struct SourceStats {
     pub url: Option<String>,
     pub tier: Option<String>,
     pub count: usize,
+}
+
+/// Which documents a search may return. The default admits everything.
+///
+/// Both halves are applied while candidates are being gathered, never to a
+/// finished result list. That is the whole point of `exclude_sources`: a
+/// search keeps a fixed pool of candidates per arm ([`CANDIDATES`]), so a
+/// source that is merely filtered out afterwards has already taken the
+/// slots the documents behind it needed. Excluded here, it takes none.
+///
+/// The store attaches no meaning to which sources are excluded — that is
+/// the caller's policy (the MCP server keeps real-time chat out of
+/// `search_posts`, and names those sources by manifest tier).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SearchFilter<'a> {
+    /// Keep only documents whose id starts with this: a source id
+    /// ("ethresearch") or any deeper path prefix
+    /// ("consensusspecs/specs/electra"). Ids are "{source}/…" by the upsert
+    /// invariant, so prefix filtering is exact and needs no join.
+    pub scope: Option<&'a str>,
+    /// Drop every document of these sources. Matched against the whole
+    /// source id, never as a string prefix: excluding "ethrnd" must not
+    /// exclude a source called "ethrnd2".
+    pub exclude_sources: &'a [String],
+}
+
+impl<'a> SearchFilter<'a> {
+    /// Only documents under a doc-id prefix.
+    pub fn scoped(scope: &'a str) -> Self {
+        Self { scope: Some(scope), exclude_sources: &[] }
+    }
+
+    /// Everything except these sources.
+    pub fn excluding(sources: &'a [String]) -> Self {
+        Self { scope: None, exclude_sources: sources }
+    }
+
+    /// Whether anything is ruled out at all. The vector arm filters AFTER
+    /// its nearest-neighbour cut, so a filter that narrows needs a much
+    /// deeper cut to have anything left.
+    fn narrows(&self) -> bool {
+        self.scope.is_some() || !self.exclude_sources.is_empty()
+    }
+
+    fn admits(&self, doc_id: &str) -> bool {
+        if self.scope.is_some_and(|scope| !doc_id.starts_with(scope)) {
+            return false;
+        }
+        let source = doc_id.split_once('/').map_or(doc_id, |(source, _)| source);
+        !self.exclude_sources.iter().any(|excluded| excluded == source)
+    }
 }
 
 /// A chunk that still needs a vector, as handed to an `Embedder`.
@@ -437,19 +498,17 @@ impl Store {
     /// BM25-ranked lexical search, collapsed to the best chunk per document.
     /// `query` is free text — anything FTS5 would choke on is neutralized.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, CoreError> {
-        self.search_scoped(query, None, limit)
+        self.search_scoped(query, SearchFilter::default(), limit)
     }
 
-    /// [`Store::search`] restricted to documents whose id starts with
-    /// `scope` — a source id ("ethresearch") or any deeper path prefix
-    /// ("consensusspecs/specs/electra"). Ids are "{source}/…" by the
-    /// upsert invariant, so prefix filtering is exact, needs no join, and
-    /// composes with the per-thread cap (scoped-out docs don't consume
-    /// cap slots).
+    /// [`Store::search`] restricted by a [`SearchFilter`]. The filter is
+    /// applied as rows stream out in rank order, so it composes with the
+    /// per-thread cap and the candidate limit: a document the filter rejects
+    /// consumes neither a cap slot nor a place among the `limit`.
     pub fn search_scoped(
         &self,
         query: &str,
-        scope: Option<&str>,
+        filter: SearchFilter<'_>,
         limit: usize,
     ) -> Result<Vec<SearchHit>, CoreError> {
         let Some(fts) = fts_query(query) else {
@@ -480,9 +539,7 @@ impl Store {
         let mut hits = Vec::new();
         while let Some(row) = rows.next()? {
             let doc_id: String = row.get(0)?;
-            if let Some(scope) = scope
-                && !doc_id.starts_with(scope)
-            {
+            if !filter.admits(&doc_id) {
                 continue;
             }
             if !seen.insert(doc_id.clone()) {
@@ -543,14 +600,47 @@ impl Store {
     /// per word of each term that missed — both capped, because the query is
     /// caller-supplied and this runs while the caller holds the store.
     ///
+    /// "The corpus" here is what the caller's search could have returned.
+    /// `exclude_sources` names sources that search never returns (see
+    /// [`SearchFilter`]): a word that occurs only in them is absent as far
+    /// as that search is concerned, and saying otherwise would silence the
+    /// notice for exactly the typos and foreign vocabulary it exists for.
+    /// A scope is different and stays out of this on purpose — a scoped miss
+    /// is answered by saying whether the word exists anywhere at all.
+    ///
     /// "Occurs" means as a whole index token. `1626ba7e` is reported absent
     /// in a corpus full of `0x1626ba7e`: to the tokenizer those are different
     /// words. A caller wording its claim must not promise more than that.
-    pub fn unmatched_terms(&self, query: &str) -> Result<Vec<UnmatchedTerm>, CoreError> {
-        let mut stmt = self
+    pub fn unmatched_terms(
+        &self,
+        query: &str,
+        exclude_sources: &[String],
+    ) -> Result<Vec<UnmatchedTerm>, CoreError> {
+        let filter = SearchFilter::excluding(exclude_sources);
+        let mut anywhere = self
             .conn
             .prepare_cached("SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ?1 LIMIT 1")?;
-        let mut exists = |text: &str| stmt.exists([fts_phrase(text)]);
+        // With sources excluded, the first match may be in one of them, so
+        // walk the matches until one is admitted. No ranking and no snippet:
+        // a row costs one rowid lookup.
+        let mut admitted = self.conn.prepare_cached(
+            "SELECT c.doc_id FROM chunks_fts
+             JOIN chunks c ON c.id = chunks_fts.rowid
+             WHERE chunks_fts MATCH ?1",
+        )?;
+        let mut exists = |text: &str| -> rusqlite::Result<bool> {
+            let phrase = fts_phrase(text);
+            if !filter.narrows() {
+                return anywhere.exists([&phrase]);
+            }
+            let mut rows = admitted.query([&phrase])?;
+            while let Some(row) = rows.next()? {
+                if filter.admits(&row.get::<_, String>(0)?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
         let mut unmatched: Vec<UnmatchedTerm> = Vec::new();
         let mut reported = HashSet::new();
         for term in query_terms(query).into_iter().take(MAX_PROBED_TERMS) {
@@ -785,10 +875,16 @@ impl Store {
     /// (1 - distance). `Ok(None)` when the lookup is impossible: no vector
     /// table, unknown doc, or a doc whose every chunk is below the embed
     /// floor. Callers that must distinguish those cases `get()` first.
+    ///
+    /// `exclude_sources` drops whole sources from the neighbors, by the same
+    /// rule as [`SearchFilter::exclude_sources`]. The reference document may
+    /// itself belong to one of them: that is how a caller asks for what the
+    /// rest of the corpus holds on the subject of an excluded document.
     pub fn similar_docs(
         &self,
         doc_id: &str,
         limit: usize,
+        exclude_sources: &[String],
     ) -> Result<Option<Vec<SearchHit>>, CoreError> {
         if !self.has_vec || limit == 0 {
             return Ok(None);
@@ -813,8 +909,12 @@ impl Store {
         let vector = vec_from_blob(&blob);
 
         // Extra headroom: the KNN list loses the source doc's own chunks
-        // and collapses multi-chunk documents.
-        let k = (limit + 1) * 3;
+        // and collapses multi-chunk documents. With sources excluded the
+        // nearest neighbors may be nearly all theirs — a day of chat sits
+        // closest to other days of chat — so the cut goes as deep as
+        // sqlite-vec allows, for the reason given in `hybrid_search_scoped`.
+        let filter = SearchFilter::excluding(exclude_sources);
+        let k = if filter.narrows() { 4096 } else { (limit + 1) * 3 };
         let mut stmt = self.conn.prepare_cached(
             "SELECT v.rowid, v.distance, c.doc_id
              FROM chunks_vec v
@@ -831,7 +931,7 @@ impl Store {
         let mut seen = HashSet::new();
         let mut picked: Vec<(i64, f64)> = Vec::new();
         for (rowid, distance, hit_doc) in rows {
-            if hit_doc == doc_id || !seen.insert(hit_doc) {
+            if hit_doc == doc_id || !filter.admits(&hit_doc) || !seen.insert(hit_doc) {
                 continue;
             }
             picked.push((rowid, distance));
@@ -1016,16 +1116,16 @@ impl Store {
         query_vec: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<SearchHit>, CoreError> {
-        self.hybrid_search_scoped(query, query_vec, None, limit)
+        self.hybrid_search_scoped(query, query_vec, SearchFilter::default(), limit)
     }
 
-    /// [`Store::hybrid_search`] restricted to a doc-id prefix, applied to
-    /// both arms (see [`Store::search_scoped`] for scope semantics).
+    /// [`Store::hybrid_search`] restricted by a [`SearchFilter`], applied to
+    /// both arms before fusion.
     pub fn hybrid_search_scoped(
         &self,
         query: &str,
         query_vec: Option<&[f32]>,
-        scope: Option<&str>,
+        filter: SearchFilter<'_>,
         limit: usize,
     ) -> Result<Vec<SearchHit>, CoreError> {
         if limit == 0 {
@@ -1034,7 +1134,7 @@ impl Store {
 
         // Lexical side: the existing doc-level ranking, which streams the
         // full match set so a document's rank is never truncated mid-dedup.
-        let lex_docs = self.search_scoped(query, scope, CANDIDATES)?;
+        let lex_docs = self.search_scoped(query, filter, CANDIDATES)?;
 
         // Vector side: KNN over chunks, deduplicated to documents in
         // distance order. Fetch extra chunks so multi-chunk documents don't
@@ -1053,14 +1153,16 @@ impl Store {
                      WHERE v.embedding MATCH ?1 AND k = ?2
                      ORDER BY v.distance",
                 )?;
-                // Scope is applied AFTER the KNN cut, so a narrow scope
-                // (one source among ~80k vectors) would filter away nearly
-                // every corpus-wide neighbor and silently drop the whole
-                // vector arm. KNN in sqlite-vec is an exhaustive scan
-                // either way, so a much deeper k under scope costs only
-                // the larger result heap.
-                // sqlite-vec rejects k above 4096.
-                let k = if scope.is_some() { 4096 } else { CANDIDATES * 2 };
+                // The filter is applied AFTER the KNN cut, so a narrow
+                // scope (one source among ~80k vectors) would filter away
+                // nearly every corpus-wide neighbor and silently drop the
+                // whole vector arm — and an excluded source that sits close
+                // to the query would do the same from the other side, by
+                // filling the cut with neighbors that are then thrown away.
+                // KNN in sqlite-vec is an exhaustive scan either way, so a
+                // much deeper k under a filter costs only the larger result
+                // heap. sqlite-vec rejects k above 4096.
+                let k = if filter.narrows() { 4096 } else { CANDIDATES * 2 };
                 let rows: Vec<(i64, String)> = stmt
                     .query_map(params![vec_blob(qv), k as i64], |row| {
                         Ok((row.get(0)?, row.get(1)?))
@@ -1068,9 +1170,7 @@ impl Store {
                     .collect::<Result<_, _>>()?;
                 let mut seen = HashSet::new();
                 for (rowid, doc_id) in rows {
-                    if let Some(scope) = scope
-                        && !doc_id.starts_with(scope)
-                    {
+                    if !filter.admits(&doc_id) {
                         continue;
                     }
                     if seen.insert(doc_id.clone()) {
@@ -1245,6 +1345,21 @@ impl Store {
             self.conn.execute("DELETE FROM meta WHERE key = ?1", [&key])?;
             Ok(())
         }
+    }
+
+    /// When the last full `build`/`update` finished, in unix seconds — how
+    /// stale this corpus is. In the file rather than read off its mtime
+    /// because opening a corpus writes to it, and because a published corpus
+    /// should report its publisher's update, not the download.
+    ///
+    /// `None` for a corpus no full update has stamped yet, and for a value
+    /// that does not parse: "not recorded" is the honest reading of both.
+    pub fn updated_at(&self) -> Result<Option<u64>, CoreError> {
+        Ok(self.meta_get("updated.at")?.and_then(|at| at.parse().ok()))
+    }
+
+    pub fn set_updated_at(&self, unix_secs: u64) -> Result<(), CoreError> {
+        self.meta_set("updated.at", &unix_secs.to_string())
     }
 
     /// Remove any writer-lock row from this database. For snapshots:

@@ -39,6 +39,19 @@ pub trait Adapter {
         state: &SyncState,
     ) -> Result<(SyncStats, Option<SyncState>), FetchError>;
 
+    /// Whether the raw files on disk are the whole of what the source
+    /// holds, as far as this adapter knows. The index asks before its
+    /// deletion pass, which reads "no raw file" as "removed upstream".
+    ///
+    /// True by default: a tarball is unpacked whole or not at all, and the
+    /// forums never drop a topic file. It matters for a kind that rebuilds
+    /// its mirror one request per file — interrupted partway, that mirror is
+    /// a slice, and pruning against it would unindex everything not yet
+    /// refetched, embeddings included.
+    fn mirror_complete(&self) -> bool {
+        true
+    }
+
     /// Parse one raw file into documents. The default reads the file as
     /// JSON and delegates to [`Adapter::parse`]; kinds whose raw files are
     /// not JSON (repo markdown) override this and leave `parse` alone.

@@ -6,7 +6,7 @@
 //! without an eval run is not a finished change.
 
 use anyhow::{Context, bail};
-use wikipethia_core::{Document, Store};
+use wikipethia_core::{Document, SearchFilter, Store};
 use serde::Deserialize;
 
 /// Results per query the metric is computed over.
@@ -48,6 +48,16 @@ pub struct Question {
     /// contribute to one score.
     #[serde(default)]
     pub expect_any: Vec<Vec<String>>,
+    /// Search within this doc-id prefix instead of the default search.
+    ///
+    /// The eval scores what the tools return, and there are two of them. A
+    /// question without a scope is searched the way `search_posts` searches:
+    /// every source except chat. A question whose answer lives in chat sets
+    /// `scope = "ethrnd"` and is searched the way `search_chat` does. Without
+    /// this a chat question could only ever score zero, and a chat document
+    /// could never be told apart from one that was merely excluded.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 impl Question {
@@ -88,6 +98,20 @@ pub fn parse_questions(text: &str) -> anyhow::Result<Vec<Question>> {
                 bail!(
                     "question {:?} lists {id:?} more than once across expect / \
                      expect_any — it would earn credit twice",
+                    q.question
+                );
+            }
+        }
+        if let Some(scope) = &q.scope {
+            if scope.trim().is_empty() {
+                bail!("question {:?} has an empty scope — omit it instead", q.question);
+            }
+            // An expected document outside the scope can never be returned,
+            // so the question's ceiling would silently be below 1.0.
+            if let Some(outside) = q.all_ids().find(|id| !id.starts_with(scope.as_str())) {
+                bail!(
+                    "question {:?} is scoped to {scope:?} but expects {outside:?}, \
+                     which that scope can never return",
                     q.question
                 );
             }
@@ -174,23 +198,32 @@ pub fn run(
     embed_query: Option<EmbedQuery<'_>>,
 ) -> anyhow::Result<()> {
     resolve_expected_docs(store, questions)?;
+    // What `search_posts` leaves out. Named by tier in one place, so the
+    // eval cannot drift from the tool it is measuring.
+    let chat = wikipethia_mcp::chat_source_ids(&store.source_stats()?);
 
-    let mut lex_total = 0.0;
-    let mut fused_total = 0.0;
+    // Two tallies, because they are two rulers: the unscoped questions are
+    // the set every recorded baseline was taken over, and folding scoped
+    // questions into their mean would move it without retrieval changing.
+    let mut main = Tally::default();
+    let mut scoped = Tally::default();
     println!("  lex fused  question");
     for q in questions {
+        let filter = match &q.scope {
+            Some(scope) => SearchFilter::scoped(scope),
+            None => SearchFilter::excluding(&chat),
+        };
         let lex: Vec<String> = store
-            .search(&q.question, K)?
+            .search_scoped(&q.question, filter, K)?
             .into_iter()
             .map(|hit| hit.doc_id)
             .collect();
         let lex_recall = recall(q, &lex);
-        lex_total += lex_recall;
         let fused_recall = match embed_query {
             Some(embed) => {
                 let vector = embed(&q.question)?;
                 let got: Vec<String> = store
-                    .hybrid_search(&q.question, Some(&vector), K)?
+                    .hybrid_search_scoped(&q.question, Some(&vector), filter, K)?
                     .into_iter()
                     .map(|hit| hit.doc_id)
                     .collect();
@@ -198,22 +231,88 @@ pub fn run(
             }
             None => lex_recall,
         };
-        fused_total += fused_recall;
-        println!(" {lex_recall:.2}  {fused_recall:.2}  {}", q.question);
+        let (tally, mark) = match &q.scope {
+            Some(scope) => (&mut scoped, format!("  [{scope}]")),
+            None => (&mut main, String::new()),
+        };
+        tally.add(lex_recall, fused_recall);
+        println!(" {lex_recall:.2}  {fused_recall:.2}  {}{mark}", q.question);
     }
-    let n = questions.len() as f64;
-    let (lex_mean, fused_mean) = (lex_total / n, fused_total / n);
-    println!(
-        "\nmean recall@{K}: lexical {lex_mean:.3}, fused {fused_mean:.3} (Δ {:+.3}) over {} questions",
-        fused_mean - lex_mean,
-        questions.len()
-    );
+    println!("\n{}", main.summary("mean"));
+    if scoped.count > 0 {
+        println!("{}", scoped.summary("scoped questions, mean"));
+    }
     Ok(())
+}
+
+/// Running totals for one group of questions.
+#[derive(Default)]
+struct Tally {
+    lexical: f64,
+    fused: f64,
+    count: usize,
+}
+
+impl Tally {
+    fn add(&mut self, lexical: f64, fused: f64) {
+        self.lexical += lexical;
+        self.fused += fused;
+        self.count += 1;
+    }
+
+    fn summary(&self, label: &str) -> String {
+        // No questions in a group is a mean of nothing, not of zero.
+        let n = self.count.max(1) as f64;
+        let (lexical, fused) = (self.lexical / n, self.fused / n);
+        format!(
+            "{label} recall@{K}: lexical {lexical:.3}, fused {fused:.3} (Δ {:+.3}) over {} questions",
+            fused - lexical,
+            self.count
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scoped question is searched within its scope — and one that expects
+    /// a document its scope can never return is refused, not scored low.
+    #[test]
+    fn a_scope_is_parsed_and_must_be_able_to_contain_its_expects() {
+        let scoped = r#"
+            [[questions]]
+            question = "When is leanVM expected to be ready?"
+            scope = "ethrnd"
+            expect_any = [["ethrnd/pq-el/2026-11-24"]]
+
+            [[questions]]
+            question = "Why does Ethereum have blobs?"
+            expect = ["eips/eip-4844"]
+        "#;
+        let questions = parse_questions(scoped).unwrap();
+        assert_eq!(questions[0].scope.as_deref(), Some("ethrnd"));
+        assert_eq!(questions[1].scope, None);
+
+        let outside = scoped.replace("ethrnd/pq-el/2026-11-24", "eips/eip-8141");
+        let err = parse_questions(&outside).err().unwrap().to_string();
+        assert!(err.contains("can never return"), "{err}");
+        let blank = scoped.replace("scope = \"ethrnd\"", "scope = \" \"");
+        let err = parse_questions(&blank).err().unwrap().to_string();
+        assert!(err.contains("empty scope"), "{err}");
+    }
+
+    #[test]
+    fn the_two_groups_of_questions_are_reported_apart() {
+        let mut tally = Tally::default();
+        tally.add(1.0, 1.0);
+        tally.add(0.0, 0.5);
+        assert_eq!(
+            tally.summary("mean"),
+            "mean recall@10: lexical 0.500, fused 0.750 (Δ +0.250) over 2 questions"
+        );
+        assert!(Tally::default().summary("mean").contains("over 0 questions"));
+    }
 
     #[test]
     fn parses_a_valid_file() {
@@ -250,6 +349,7 @@ mod tests {
             question: "q".into(),
             expect: ids(expect),
             expect_any: expect_any.iter().map(|g| ids(g)).collect(),
+            scope: None,
         }
     }
 
