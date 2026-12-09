@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod client;
+pub mod discord_archive;
 pub mod discourse;
 pub mod error;
 pub mod feed;
@@ -13,6 +14,7 @@ mod xml;
 
 pub use adapter::{Adapter, DiscourseAdapter};
 pub use client::{Clock, HttpClient, RealClock};
+pub use discord_archive::DiscordArchiveAdapter;
 pub use error::FetchError;
 pub use feed::FeedAdapter;
 pub use page::PageAdapter;

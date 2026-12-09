@@ -1,6 +1,6 @@
-//! Offline tests of the repo, feed and page adapters: tarball unpack + filtering,
-//! change detection, deletion pass, commit-feed dates, RSS walk, and the
-//! parse paths. A fake Fetcher serves committed fixtures — no network, no
+//! Offline tests of the repo, feed, page and Discord-archive adapters: tarball
+//! unpack + filtering, change detection, deletion pass, commit-feed dates, RSS
+//! walk, per-file listing sync, and the parse paths. A fake Fetcher serves committed fixtures — no network, no
 //! git binary, anywhere.
 
 use std::cell::RefCell;
@@ -10,7 +10,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use wikipethia_fetch::{
-    Adapter, FeedAdapter, FetchError, Fetcher, PageAdapter, RepoAdapter, SyncIntent, SyncState,
+    Adapter, DiscordArchiveAdapter, FeedAdapter, FetchError, Fetcher, PageAdapter, RepoAdapter,
+    SyncIntent, SyncState,
 };
 use serde_json::Value;
 
@@ -774,4 +775,783 @@ fn a_page_parses_into_one_citable_document() {
     let doc = &adapter.parse_file(&with_bom).unwrap()[0];
     assert_eq!(doc.title, "The Ethereum Foundation Mandate");
     assert!(doc.content.starts_with("This mandate was originally published"), "{}", doc.content);
+}
+
+// ---- Discord archive ----------------------------------------------------
+
+const ARCHIVE_ATOM: &str = "https://github.com/ethereum/eth-rnd-archive/commits/master.atom";
+/// The newest commit in `commits.atom`.
+const HEAD: &str = "abc123";
+/// pq-el's tree hash in `discord_root_tree.json`.
+const EL_TREE: &str = "14572c0a377af5af359583c84835d33db4529076";
+/// The blob hash `discord_channel_tree.json` gives pq-el/2026-11-25.json.
+const DAY_25_BLOB: &str = "de773836f3b756bd08e60edc7d9e33757cea0866";
+
+const DAY_24: &str = "pq-el/2026-11-24.json";
+const DAY_25: &str = "pq-el/2026-11-25.json";
+const THREAD_DAY: &str = "pq-el/_threads/Native System Contracts/2026-12-02.json";
+const THREAD_DAY_ENCODED: &str = "pq-el/_threads/Native%20System%20Contracts/2026-12-02.json";
+
+fn archive_adapter(data_dir: &Path, channels: &[&str]) -> DiscordArchiveAdapter {
+    DiscordArchiveAdapter {
+        source_id: "ethrnd".into(),
+        repo_url: "https://github.com/ethereum/eth-rnd-archive".into(),
+        branch: "master".into(),
+        channels: channels.iter().map(|c| c.to_string()).collect(),
+        data_dir: data_dir.to_path_buf(),
+    }
+}
+
+fn raw_url(head: &str, encoded_path: &str) -> String {
+    format!("https://raw.githubusercontent.com/ethereum/eth-rnd-archive/{head}/{encoded_path}")
+}
+
+fn root_tree_url(head: &str) -> String {
+    format!("https://api.github.com/repos/ethereum/eth-rnd-archive/git/trees/{head}")
+}
+
+fn channel_tree_url(tree: &str) -> String {
+    format!("https://api.github.com/repos/ethereum/eth-rnd-archive/git/trees/{tree}?recursive=1")
+}
+
+/// The archive with `head` as its newest commit and pq-el's tree, hashed
+/// `tree`, listing `channel_tree`. Every day file answers at that commit.
+fn archive_web_at(head: &str, tree: &str, channel_tree: &str) -> (FakeWeb, Rc<RefCell<Vec<String>>>) {
+    let mut web = FakeWeb::default();
+    web.texts
+        .insert(ARCHIVE_ATOM.into(), fixture_text("commits.atom").replace(HEAD, head));
+    web.texts.insert(
+        root_tree_url(head),
+        fixture_text("discord_root_tree.json").replace(EL_TREE, tree),
+    );
+    web.texts.insert(channel_tree_url(tree), channel_tree.to_string());
+    for (path, fixture) in [
+        (DAY_24, "discord_day.json"),
+        (DAY_25, "discord_day.json"),
+        (THREAD_DAY_ENCODED, "discord_thread_day.json"),
+    ] {
+        web.texts.insert(raw_url(head, path), fixture_text(fixture));
+    }
+    let requests = Rc::clone(&web.requests);
+    (web, requests)
+}
+
+/// The archive exactly as the fixtures recorded it.
+fn archive_web() -> (FakeWeb, Rc<RefCell<Vec<String>>>) {
+    archive_web_at(HEAD, EL_TREE, &fixture_text("discord_channel_tree.json"))
+}
+
+/// The same archive one push later: a new head, pq-el's tree rehashed, and
+/// 2026-11-25 — a day still being written to — carrying a new blob hash.
+fn archive_web_one_push_later() -> (FakeWeb, Rc<RefCell<Vec<String>>>) {
+    archive_web_at(
+        "fed999",
+        "aaaa1111",
+        &fixture_text("discord_channel_tree.json").replace(DAY_25_BLOB, "0000beef"),
+    )
+}
+
+fn day_file_requests(requests: &Rc<RefCell<Vec<String>>>) -> Vec<String> {
+    requests
+        .borrow()
+        .iter()
+        .filter(|u| u.starts_with("https://raw.githubusercontent.com/"))
+        .cloned()
+        .collect()
+}
+
+fn archive_files(adapter: &DiscordArchiveAdapter, dir: &Path) -> Vec<String> {
+    adapter
+        .raw_files()
+        .unwrap()
+        .iter()
+        .map(|p| p.strip_prefix(dir.join("files")).unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// First sync of one channel: three requests to learn what exists, then one
+/// per day file — channel days and thread days, never an attachment.
+#[test]
+fn an_archive_sync_fetches_day_files_and_leaves_attachments_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    assert!(adapter.raw_files().is_err(), "unsynced reads as an error, like the other kinds");
+
+    let (mut web, requests) = archive_web();
+    let (stats, advanced) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped, stats.pruned), (3, 0, 0, 0));
+    assert_eq!(archive_files(&adapter, dir.path()), [DAY_24, DAY_25, THREAD_DAY]);
+
+    assert_eq!(
+        *requests.borrow(),
+        [
+            ARCHIVE_ATOM.to_string(),
+            root_tree_url(HEAD),
+            channel_tree_url(EL_TREE),
+            raw_url(HEAD, DAY_24),
+            raw_url(HEAD, DAY_25),
+            raw_url(HEAD, THREAD_DAY_ENCODED),
+        ],
+        "every file is pinned to the head commit, and no .bin is asked for"
+    );
+
+    let next = advanced.expect("a complete walk advances the checkpoint");
+    assert_eq!(next.head_sha, HEAD);
+    assert_eq!(next.blobs.len(), 3);
+    assert_eq!(next.blobs[DAY_25], DAY_25_BLOB);
+}
+
+/// Three levels of "nothing to do", each cheaper than a fetch: the same
+/// head costs one request, a new head with pq-el untouched costs two.
+#[test]
+fn an_archive_sync_asks_for_nothing_it_already_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, _) = archive_web();
+    let (_, advanced) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    let synced = advanced.unwrap();
+
+    let (mut web, requests) = archive_web();
+    let (stats, advanced) = adapter.sync(&mut web, &everything(), &synced).unwrap();
+    assert_eq!(*requests.borrow(), [ARCHIVE_ATOM.to_string()]);
+    assert_eq!(stats.processed(), 0);
+    assert!(advanced.is_none(), "an unchanged head earns no advance");
+
+    // Upstream pushes hourly, for 170 channels. Most pushes do not touch ours.
+    let (mut web, requests) =
+        archive_web_at("fed999", EL_TREE, &fixture_text("discord_channel_tree.json"));
+    let (stats, advanced) = adapter.sync(&mut web, &everything(), &synced).unwrap();
+    assert_eq!(*requests.borrow(), [ARCHIVE_ATOM.to_string(), root_tree_url("fed999")]);
+    assert_eq!(stats.processed(), 0);
+    let next = advanced.expect("the new head is recorded, so the next run stops at one request");
+    assert_eq!(next.head_sha, "fed999");
+    assert_eq!(next.blobs, synced.blobs, "an untouched channel keeps its record");
+}
+
+#[test]
+fn one_changed_day_refetches_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, _) = archive_web();
+    let (_, advanced) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+
+    let (mut web, requests) = archive_web_one_push_later();
+    let (stats, advanced) = adapter.sync(&mut web, &everything(), &advanced.unwrap()).unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (0, 1, 2));
+    assert_eq!(day_file_requests(&requests), [raw_url("fed999", DAY_25)]);
+    assert_eq!(advanced.unwrap().blobs[DAY_25], "0000beef");
+}
+
+/// A first sync is thousands of requests. Killed partway, it must pick up
+/// where it stopped — from the per-channel state on disk, since the
+/// checkpoint is only ever written at the end.
+#[test]
+fn an_interrupted_archive_sync_resumes_from_what_is_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, _) = archive_web();
+    web.texts.remove(&raw_url(HEAD, DAY_25));
+    assert!(adapter.sync(&mut web, &everything(), &SyncState::default()).is_err());
+    assert_eq!(archive_files(&adapter, dir.path()), [DAY_24]);
+
+    let (mut web, requests) = archive_web();
+    let (stats, advanced) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    assert_eq!((stats.fetched, stats.skipped), (2, 1));
+    assert_eq!(
+        day_file_requests(&requests),
+        [raw_url(HEAD, DAY_25), raw_url(HEAD, THREAD_DAY_ENCODED)]
+    );
+    assert_eq!(advanced.unwrap().blobs.len(), 3);
+}
+
+/// A downloaded corpus has the documents and the checkpoint but no raw
+/// files. Its update must fetch what changed since the snapshot, not every
+/// file the archive holds.
+#[test]
+fn a_downloaded_corpus_fetches_only_what_changed() {
+    let publisher = tempfile::tempdir().unwrap();
+    let (mut web, _) = archive_web();
+    let (_, advanced) = archive_adapter(publisher.path(), &["pq-el"])
+        .sync(&mut web, &everything(), &SyncState::default())
+        .unwrap();
+    let shipped = advanced.unwrap();
+    let downloaded = SyncIntent { mirror_absent: true, ..SyncIntent::default() };
+
+    // Nothing upstream has moved since the snapshot: one request.
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, requests) = archive_web();
+    let (stats, _) = adapter.sync(&mut web, &downloaded, &shipped).unwrap();
+    assert_eq!(*requests.borrow(), [ARCHIVE_ATOM.to_string()]);
+    assert_eq!(stats.processed(), 0);
+
+    // One push later: the one changed day, and nothing else.
+    let (mut web, requests) = archive_web_one_push_later();
+    let (stats, advanced) = adapter.sync(&mut web, &downloaded, &shipped).unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (0, 1, 2));
+    assert_eq!(day_file_requests(&requests), [raw_url("fed999", DAY_25)]);
+    assert_eq!(archive_files(&adapter, dir.path()), [DAY_25]);
+    let next = advanced.unwrap();
+    assert_eq!(next.blobs.len(), 3, "the checkpoint still speaks for the files not on disk");
+    assert_eq!(next.blobs[DAY_25], "0000beef");
+
+    // And the run after that, with the mirror still partial, stays quiet.
+    let (mut web, requests) = archive_web_one_push_later();
+    let (stats, _) = adapter.sync(&mut web, &downloaded, &next).unwrap();
+    assert_eq!(*requests.borrow(), [ARCHIVE_ATOM.to_string()]);
+    assert_eq!(stats.processed(), 0);
+
+    // `--full` is how the mirror is rebuilt on purpose: every file not on
+    // disk is fetched, whatever the checkpoint says.
+    let full = SyncIntent { full: true, ..downloaded };
+    let (mut web, requests) = archive_web_one_push_later();
+    let (stats, _) = adapter.sync(&mut web, &full, &next).unwrap();
+    assert_eq!((stats.updated, stats.skipped), (2, 1));
+    assert_eq!(day_file_requests(&requests).len(), 2);
+    assert_eq!(archive_files(&adapter, dir.path()), [DAY_24, DAY_25, THREAD_DAY]);
+}
+
+/// The other side of trusting the checkpoint: without the downloaded-corpus
+/// flag, a file that is not on disk is missing. A wiped data dir must be
+/// refetched, or the index would read the whole source as deleted.
+#[test]
+fn a_wiped_mirror_is_refetched_rather_than_taken_on_the_checkpoints_word() {
+    let first = tempfile::tempdir().unwrap();
+    let (mut web, _) = archive_web();
+    let (_, advanced) = archive_adapter(first.path(), &["pq-el"])
+        .sync(&mut web, &everything(), &SyncState::default())
+        .unwrap();
+
+    let wiped = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(wiped.path(), &["pq-el"]);
+    let (mut web, requests) = archive_web();
+    let (stats, _) = adapter.sync(&mut web, &everything(), &advanced.unwrap()).unwrap();
+    assert_eq!(day_file_requests(&requests).len(), 3);
+    assert_eq!(stats.processed(), 3);
+    assert_eq!(archive_files(&adapter, wiped.path()).len(), 3);
+}
+
+/// Each of these looks, to a naive diff, like a channel that lost its files.
+/// All three must fail loudly and leave the mirror as it was.
+#[test]
+fn a_listing_that_cannot_be_trusted_prunes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, _) = archive_web();
+    adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    let listing = fixture_text("discord_channel_tree.json");
+
+    // A channel that is no longer a directory upstream (renamed, most likely).
+    let renamed = archive_adapter(dir.path(), &["pq-el", "pq-renamed"]);
+    let (mut web, requests) = archive_web();
+    let err = renamed.sync(&mut web, &everything(), &SyncState::default()).unwrap_err();
+    assert!(err.to_string().contains("pq-renamed"), "{err}");
+    assert!(day_file_requests(&requests).is_empty(), "refused before any channel was touched");
+
+    // GitHub cut the listing short.
+    let (mut web, _) = archive_web_at(
+        "fed999",
+        "aaaa1111",
+        &listing.replace("\"truncated\": false", "\"truncated\": true"),
+    );
+    let err = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap_err();
+    assert!(err.to_string().contains("truncated"), "{err}");
+
+    // The channel lists nothing we recognise: a layout change, not a purge.
+    let (mut web, _) = archive_web_at("fed999", "aaaa1111", &listing.replace(".json\"", ".txt\""));
+    let err = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap_err();
+    assert!(err.to_string().contains("refusing to prune"), "{err}");
+
+    assert_eq!(archive_files(&adapter, dir.path()), [DAY_24, DAY_25, THREAD_DAY]);
+}
+
+#[test]
+fn a_day_removed_upstream_is_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, _) = archive_web();
+    let (_, advanced) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+
+    let mut listing: Value = serde_json::from_str(&fixture_text("discord_channel_tree.json")).unwrap();
+    listing["tree"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["path"] != "2026-11-25.json");
+    let (mut web, requests) = archive_web_at("fed999", "aaaa1111", &listing.to_string());
+    let (stats, advanced) = adapter.sync(&mut web, &everything(), &advanced.unwrap()).unwrap();
+    assert_eq!((stats.pruned, stats.skipped), (1, 2));
+    assert!(day_file_requests(&requests).is_empty());
+    assert_eq!(archive_files(&adapter, dir.path()), [DAY_24, THREAD_DAY]);
+    assert!(!advanced.unwrap().blobs.contains_key(DAY_25));
+}
+
+/// `--limit` sees an arbitrary slice: it keeps what it fetched and claims
+/// nothing — no checkpoint, no "this channel is done".
+#[test]
+fn a_limited_archive_sync_keeps_its_files_and_claims_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let limited = SyncIntent { limit: Some(1), ..SyncIntent::default() };
+    let (mut web, _) = archive_web();
+    let (stats, advanced) = adapter.sync(&mut web, &limited, &SyncState::default()).unwrap();
+    assert_eq!(stats.fetched, 1);
+    assert!(advanced.is_none());
+
+    let (mut web, requests) = archive_web();
+    let (stats, advanced) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    assert_eq!((stats.fetched, stats.skipped), (2, 1));
+    assert!(requests.borrow().contains(&channel_tree_url(EL_TREE)), "the channel was listed again");
+    assert!(advanced.is_some());
+}
+
+/// A 200 that is not a day of chat — an error page, a Git LFS pointer —
+/// must not land on disk to be indexed as one. One such file is skipped
+/// rather than fatal: upstream pushes hourly, and a single truncated commit
+/// must not cost the source every file and channel sorted after it.
+#[test]
+fn one_reply_that_is_not_a_day_of_chat_is_skipped_and_asked_for_again() {
+    let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0c03dd\nsize 131\n";
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, _) = archive_web();
+    web.texts.insert(raw_url(HEAD, DAY_24), pointer.into());
+    let (stats, advanced) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    assert_eq!(stats.fetched, 2, "the files after the bad one are still fetched");
+    assert_eq!(archive_files(&adapter, dir.path()), [DAY_25, THREAD_DAY]);
+    let next = advanced.unwrap();
+    assert!(!next.blobs.contains_key(DAY_24), "nothing is recorded for a file not held");
+    // The channel is not done, so the index must not prune against it…
+    assert!(!adapter.mirror_complete());
+
+    // …and the next run, at the very same commit, asks for that file again.
+    let (mut web, requests) = archive_web();
+    let (stats, _) = adapter.sync(&mut web, &everything(), &next).unwrap();
+    assert_eq!(day_file_requests(&requests), [raw_url(HEAD, DAY_24)]);
+    assert_eq!((stats.fetched, stats.skipped), (1, 2));
+    assert!(adapter.mirror_complete());
+}
+
+/// Several in a row is the host, not the files. Stop, rather than spend a
+/// request on every remaining file to collect the same answer.
+#[test]
+fn three_bad_replies_in_a_row_stop_the_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, _) = archive_web();
+    for path in [DAY_24, DAY_25, THREAD_DAY_ENCODED] {
+        web.texts.insert(raw_url(HEAD, path), "<html>Service unavailable</html>".into());
+    }
+    let err = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap_err();
+    assert!(err.to_string().contains("looks like the host"), "{err}");
+    assert!(archive_files(&adapter, dir.path()).is_empty());
+}
+
+/// What the index asks before its deletion pass. A mirror being rebuilt one
+/// request per file is a slice of the source until the rebuild finishes, and
+/// pruning against a slice would unindex everything not yet refetched.
+#[test]
+fn the_mirror_is_complete_only_after_a_pass_runs_to_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    assert!(!adapter.mirror_complete(), "never synced");
+
+    let limited = SyncIntent { limit: Some(1), ..SyncIntent::default() };
+    let (mut web, _) = archive_web();
+    adapter.sync(&mut web, &limited, &SyncState::default()).unwrap();
+    assert!(!adapter.mirror_complete(), "a --limit run saw a slice");
+
+    let (mut web, _) = archive_web();
+    let (_, advanced) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    assert!(adapter.mirror_complete());
+
+    // A wiped mirror whose refetch dies partway: the case this exists for.
+    fs::remove_dir_all(dir.path().join("files")).unwrap();
+    let (mut web, _) = archive_web();
+    web.texts.remove(&raw_url(HEAD, DAY_25));
+    assert!(adapter.sync(&mut web, &everything(), &advanced.unwrap()).is_err());
+    assert_eq!(archive_files(&adapter, dir.path()), [DAY_24]);
+    assert!(!adapter.mirror_complete(), "one of three files is not the source");
+}
+
+#[test]
+fn a_channel_day_parses_into_one_citable_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, _) = archive_web();
+    adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+
+    let docs = adapter.parse_file(&dir.path().join("files").join(DAY_24)).unwrap();
+    assert_eq!(docs.len(), 1, "a day is one document, not one per message");
+    let doc = &docs[0];
+    assert_eq!(doc.id, "ethrnd/pq-el/2026-11-24");
+    assert_eq!(doc.source, "ethrnd");
+    assert_eq!(doc.url, "https://github.com/ethereum/eth-rnd-archive/blob/master/pq-el/2026-11-24.json");
+    // The date is in the title because search caps results per title.
+    assert_eq!(doc.title, "#pq-el — 2026-11-24");
+    assert_eq!(doc.published, "2026-11-24T00:23:53Z");
+    assert_eq!(doc.author, None);
+
+    // Five messages from three people, each under its own speaker and time.
+    assert!(
+        doc.content.starts_with("**derekchiang** · 00:23\nas i understand it (@user can correct me"),
+        "{}",
+        &doc.content[..120]
+    );
+    // The same person sixteen minutes later is headed again: one header per
+    // speaker would have left the second message looking like 00:23.
+    assert!(doc.content.contains("\n\n**derekchiang** · 00:39\nwhat's less clear to me"));
+    assert_eq!(doc.content.matches("**kevaundray** · ").count(), 2);
+    assert!(doc.content.contains("\n\n**lightclient** · 00:59\n"));
+    assert!(!doc.content.contains("<@"), "unresolved mention ids are noise");
+
+    assert_eq!(doc.meta["channel"], "pq-el");
+    assert_eq!(doc.meta["category"], "Post-Quantum");
+    assert_eq!(doc.meta["messages"], 5);
+    assert_eq!(
+        doc.meta["participants"],
+        serde_json::json!(["derekchiang", "kevaundray", "lightclient"])
+    );
+    assert!(!doc.meta.contains_key("thread"));
+    // No topic_id: the MCP tools key thread behaviour on it, and a day of
+    // chat is a standalone document to them.
+    assert!(!doc.meta.contains_key("topic_id"));
+}
+
+#[test]
+fn a_thread_day_is_titled_by_its_thread_and_cited_at_an_encoded_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, _) = archive_web();
+    adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+
+    let docs = adapter.parse_file(&dir.path().join("files").join(THREAD_DAY)).unwrap();
+    let doc = &docs[0];
+    assert_eq!(doc.id, "ethrnd/pq-el/_threads/Native System Contracts/2026-12-02");
+    // No date: a thread's days share a title, so the per-title cap treats
+    // the thread as one conversation.
+    assert_eq!(doc.title, "#pq-el › Native System Contracts");
+    assert_eq!(
+        doc.url,
+        format!("https://github.com/ethereum/eth-rnd-archive/blob/master/{THREAD_DAY_ENCODED}")
+    );
+    assert_eq!(doc.published, "2026-12-02T07:42:35Z");
+    assert_eq!(doc.meta["thread"], "Native System Contracts");
+    assert!(doc.content.contains("yes, let's use #channel"));
+    assert!(doc.content.contains("on the call @user."));
+}
+
+/// What the fixtures happen not to contain: a GIF-only message (the archive
+/// stores it empty), an attachment, a missing author, and both spellings of
+/// the attachments key — the archive's README uses one, its files the other.
+#[test]
+fn empty_messages_are_dropped_and_attachments_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let channel = dir.path().join("files/pq-el");
+    fs::create_dir_all(&channel).unwrap();
+
+    let day = channel.join("2026-01-02.json");
+    fs::write(
+        &day,
+        r#"[
+          {"author": "a", "content": "", "created_at": "2026-01-02T10:00:00+00:00", "attachments": []},
+          {"author": "a", "content": "benchmarks", "created_at": "2026-01-02T10:01:00+00:00",
+           "attachments": [{"type": "image/png", "origin_name": "bench.png", "content": "0c03dd"}]},
+          {"author": null, "content": "", "created_at": "2026-01-02T10:02:00+00:00",
+           "attachements": [{"type": "application/pdf", "origin_name": "", "content": "55d267"}]}
+        ]"#,
+    )
+    .unwrap();
+    let doc = &adapter.parse_file(&day).unwrap()[0];
+    assert_eq!(
+        doc.content,
+        "**a** · 10:01\nbenchmarks\n[attachment: bench.png]\n\n**unknown** · 10:02\n[attachment]"
+    );
+    assert_eq!(doc.meta["messages"], 2);
+    assert_eq!(doc.published, "2026-01-02T10:01:00Z", "dated by the first message kept");
+
+    // Nothing left to say: no document, rather than an empty one.
+    let silent = channel.join("2026-01-03.json");
+    fs::write(&silent, r#"[{"author": "a", "content": "  ", "created_at": "2026-01-03T10:00:00+00:00"}]"#).unwrap();
+    assert!(adapter.parse_file(&silent).unwrap().is_empty());
+}
+
+/// A burst — one person, one minute — runs on under a single header. The
+/// header returns as soon as either the speaker or the minute changes.
+#[test]
+fn a_header_marks_every_change_of_speaker_or_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let channel = dir.path().join("files/pq-el");
+    fs::create_dir_all(&channel).unwrap();
+    let day = channel.join("2026-01-02.json");
+    fs::write(
+        &day,
+        r#"[
+          {"author": "a", "content": "one", "created_at": "2026-01-02T09:00:05+00:00"},
+          {"author": "a", "content": "two", "created_at": "2026-01-02T09:00:40+00:00"},
+          {"author": "a", "content": "three", "created_at": "2026-01-02T17:00:00+00:00"},
+          {"author": "b", "content": "four", "created_at": "2026-01-02T17:00:30+00:00"}
+        ]"#,
+    )
+    .unwrap();
+    let doc = &adapter.parse_file(&day).unwrap()[0];
+    assert_eq!(
+        doc.content,
+        "**a** · 09:00\none\n\ntwo\n\n**a** · 17:00\nthree\n\n**b** · 17:00\nfour"
+    );
+}
+
+/// Sync records a file's hash and never asks for it again, so a day that
+/// could not be parsed whole would fail on every index run.
+#[test]
+fn a_malformed_message_costs_itself_and_not_the_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let channel = dir.path().join("files/pq-el");
+    fs::create_dir_all(&channel).unwrap();
+    let day = channel.join("2026-01-02.json");
+    fs::write(
+        &day,
+        r#"[
+          {"author": "a", "content": 123, "created_at": "2026-01-02T09:00:00+00:00"},
+          "not a message at all",
+          {"author": "b", "content": "still here", "created_at": "2026-01-02T09:05:00+00:00"}
+        ]"#,
+    )
+    .unwrap();
+    let doc = &adapter.parse_file(&day).unwrap()[0];
+    assert_eq!(doc.content, "**b** · 09:05\nstill here");
+    assert_eq!(doc.meta["messages"], 1);
+}
+
+/// Chat is casual about closing code fences, and the chunker carries fence
+/// state across the whole document. Measured on the real archive before the
+/// fix: one one-line fenced quote in allcoredevs/2021-03-03 swallowed the
+/// next 42 speaker turns into a single block, cut every 2,000 characters.
+#[test]
+fn one_unclosed_fence_does_not_swallow_the_rest_of_the_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let channel = dir.path().join("files/pq-el");
+    fs::create_dir_all(&channel).unwrap();
+
+    let mut messages = vec![serde_json::json!({
+        "author": "quoter",
+        "content": "```the spec says validators MUST do this```",
+        "created_at": "2026-01-02T09:00:00+00:00",
+    })];
+    for minute in 1..=45 {
+        messages.push(serde_json::json!({
+            "author": if minute % 2 == 0 { "alice" } else { "bob" },
+            "content": format!("message {minute}: {}", "a point about aggregation ".repeat(5)),
+            "created_at": format!("2026-01-02T09:{minute:02}:00+00:00"),
+        }));
+    }
+    let day = channel.join("2026-01-02.json");
+    fs::write(&day, serde_json::to_string(&messages).unwrap()).unwrap();
+
+    let doc = &adapter.parse_file(&day).unwrap()[0];
+    let paragraphs: Vec<&str> = doc.content.split("\n\n").collect();
+    let chunks = wikipethia_core::chunk(&doc.content);
+    assert!(chunks.len() > 2, "long enough to need several chunks");
+    for chunk in &chunks {
+        for piece in chunk.split("\n\n") {
+            assert!(
+                paragraphs.contains(&piece),
+                "a chunk was cut inside a message: {piece:?}"
+            );
+        }
+    }
+}
+
+/// `rm -rf data/<id>/files` is how a person asks for a refetch. The state
+/// directory survives it — and a stamp trusted without looking at the files
+/// would answer "unchanged", after which the index would find no raw files
+/// and unindex the whole source.
+#[test]
+fn deleting_the_files_while_the_state_survives_refetches_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, _) = archive_web();
+    let (_, advanced) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    let synced = advanced.unwrap();
+
+    fs::remove_dir_all(dir.path().join("files")).unwrap();
+    assert!(dir.path().join("state/pq-el.json").is_file());
+
+    // Same head, same checkpoint: every reason to take the shortcut but one.
+    let (mut web, requests) = archive_web();
+    let (stats, _) = adapter.sync(&mut web, &everything(), &synced).unwrap();
+    assert_eq!(day_file_requests(&requests).len(), 3);
+    assert_eq!(stats.processed(), 3);
+    assert_eq!(archive_files(&adapter, dir.path()), [DAY_24, DAY_25, THREAD_DAY]);
+
+    // One file gone is enough to stop trusting the channel's stamp.
+    fs::remove_file(dir.path().join("files").join(DAY_24)).unwrap();
+    let (mut web, requests) = archive_web();
+    adapter.sync(&mut web, &everything(), &synced).unwrap();
+    assert_eq!(day_file_requests(&requests), [raw_url(HEAD, DAY_24)]);
+}
+
+/// A pass on a downloaded corpus finishes without most of the channel's
+/// files on disk — correctly. Its stamp must not vouch for them to a later
+/// run that has no checkpoint to lean on, such as a fresh `build` in the
+/// same clone.
+#[test]
+fn a_downloaded_pass_does_not_vouch_for_files_it_never_fetched() {
+    let publisher = tempfile::tempdir().unwrap();
+    let (mut web, _) = archive_web();
+    let (_, advanced) = archive_adapter(publisher.path(), &["pq-el"])
+        .sync(&mut web, &everything(), &SyncState::default())
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let downloaded = SyncIntent { mirror_absent: true, ..SyncIntent::default() };
+    let (mut web, _) = archive_web_one_push_later();
+    adapter.sync(&mut web, &downloaded, &advanced.unwrap()).unwrap();
+    assert_eq!(archive_files(&adapter, dir.path()), [DAY_25]);
+
+    // A new database: no flag, no checkpoint, and the same upstream tree.
+    let (mut web, requests) = archive_web_one_push_later();
+    let (stats, _) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    assert_eq!(
+        day_file_requests(&requests),
+        [raw_url("fed999", DAY_24), raw_url("fed999", THREAD_DAY_ENCODED)]
+    );
+    assert_eq!((stats.fetched, stats.skipped), (2, 1));
+    assert_eq!(archive_files(&adapter, dir.path()), [DAY_24, DAY_25, THREAD_DAY]);
+}
+
+/// A pass that dies after writing a file has left the disk ahead of the
+/// last stamp. If upstream then returns to the stamped tree, the channel
+/// must still be looked at — the stamp no longer describes what is here.
+#[test]
+fn an_interrupted_pass_takes_the_old_stamp_off_first() {
+    const DAY_24_BLOB: &str = "ceff745734c9524cae819fef9b4157b1277a66c0";
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let (mut web, _) = archive_web();
+    let (_, advanced) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    let synced = advanced.unwrap();
+
+    // A push changes two days; the pass writes the first and dies on the second.
+    let listing = fixture_text("discord_channel_tree.json");
+    assert!(listing.contains(DAY_24_BLOB));
+    let pushed = listing.replace(DAY_24_BLOB, "1111aaaa").replace(DAY_25_BLOB, "0000beef");
+    let (mut web, _) = archive_web_at("fed999", "aaaa1111", &pushed);
+    web.texts.remove(&raw_url("fed999", DAY_25));
+    assert!(adapter.sync(&mut web, &everything(), &synced).is_err());
+
+    // Upstream is back at the tree we last stamped.
+    let (mut web, requests) = archive_web_at("fed998", EL_TREE, &listing);
+    let (stats, _) = adapter.sync(&mut web, &everything(), &synced).unwrap();
+    assert_eq!(day_file_requests(&requests), [raw_url("fed998", DAY_24)]);
+    assert_eq!((stats.updated, stats.skipped), (1, 2));
+}
+
+/// GitHub answers a spent unauthenticated quota with a 403. "HTTP 403" on
+/// its own reads like a permissions problem and says nothing about waiting.
+#[test]
+fn a_spent_api_quota_is_named_as_such() {
+    struct OutOfQuota;
+    impl Fetcher for OutOfQuota {
+        fn get_json(&mut self, url: &str) -> Result<Value, FetchError> {
+            Err(FetchError::Shape(format!("unexpected get_json({url})")))
+        }
+        fn get_text(&mut self, url: &str) -> Result<String, FetchError> {
+            if url.starts_with("https://api.github.com/") {
+                return Err(FetchError::Status { url: url.to_string(), status: 403 });
+            }
+            Ok(fixture_text("commits.atom"))
+        }
+        fn get_bytes(&mut self, url: &str) -> Result<Vec<u8>, FetchError> {
+            Err(FetchError::Shape(format!("unexpected get_bytes({url})")))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let err = adapter
+        .sync(&mut OutOfQuota, &everything(), &SyncState::default())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("60 unauthenticated API requests an hour"), "{err}");
+    assert!(err.contains("resumes"), "{err}");
+
+    // A 429 reaches the adapter differently: the client retries it, then
+    // reports the retries as exhausted. Same cause, same explanation.
+    struct Throttled;
+    impl Fetcher for Throttled {
+        fn get_json(&mut self, url: &str) -> Result<Value, FetchError> {
+            Err(FetchError::Shape(format!("unexpected get_json({url})")))
+        }
+        fn get_text(&mut self, url: &str) -> Result<String, FetchError> {
+            if url.starts_with("https://api.github.com/") {
+                return Err(FetchError::RetriesExhausted {
+                    url: url.to_string(),
+                    attempts: 5,
+                    last_error: "HTTP 429".into(),
+                });
+            }
+            Ok(fixture_text("commits.atom"))
+        }
+        fn get_bytes(&mut self, url: &str) -> Result<Vec<u8>, FetchError> {
+            Err(FetchError::Shape(format!("unexpected get_bytes({url})")))
+        }
+    }
+    let err = adapter
+        .sync(&mut Throttled, &everything(), &SyncState::default())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("HTTP 429"), "{err}");
+    assert!(err.contains("60 unauthenticated API requests an hour"), "{err}");
+}
+
+/// Relay bots carry other people's messages, each prefixed with the
+/// speaker's name. Credited to the bot, a bridged day is one participant
+/// talking to itself.
+#[test]
+fn bridged_messages_are_credited_to_the_people_who_wrote_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = archive_adapter(dir.path(), &["pq-el"]);
+    let channel = dir.path().join("files/pq-el");
+    fs::create_dir_all(&channel).unwrap();
+    let day = channel.join("2021-04-09.json");
+    fs::write(
+        &day,
+        r#"[
+          {"author": "bridge-bot", "content": "<potuz0> No that obviously doesn't work for ssz",
+           "created_at": "2021-04-09T14:02:10+00:00"},
+          {"author": "bridge-bot", "content": "<potuz0> unless we change the type",
+           "created_at": "2021-04-09T14:02:40+00:00"},
+          {"author": "eth2_gitter_bot", "content": "<vbuterin> agreed, see <@755590043632140352>",
+           "created_at": "2021-04-09T14:05:00+00:00"},
+          {"author": "bridge-bot", "content": "<corcoranwill>", "created_at": "2021-04-09T14:06:00+00:00"},
+          {"author": "bridge-bot", "content": "bridge restarted", "created_at": "2021-04-09T14:07:00+00:00"},
+          {"author": "lightclient", "content": "<T> is the generic here", "created_at": "2021-04-09T14:08:00+00:00"}
+        ]"#,
+    )
+    .unwrap();
+    let doc = &adapter.parse_file(&day).unwrap()[0];
+    assert_eq!(
+        doc.content,
+        "**potuz0** · 14:02\nNo that obviously doesn't work for ssz\n\nunless we change the type\n\n\
+         **vbuterin** · 14:05\nagreed, see @user\n\n\
+         **bridge-bot** · 14:07\nbridge restarted\n\n\
+         **lightclient** · 14:08\n<T> is the generic here"
+    );
+    assert_eq!(
+        doc.meta["participants"],
+        serde_json::json!(["potuz0", "vbuterin", "bridge-bot", "lightclient"])
+    );
+    // The bare relayed name carried nothing to keep.
+    assert_eq!(doc.meta["messages"], 5);
+    // And the document says some of its names came across a bridge.
+    assert_eq!(doc.meta["bridges"], serde_json::json!(["bridge-bot", "eth2_gitter_bot"]));
+
+    // A day with no relayed message says nothing about bridges.
+    let plain = channel.join("2021-04-10.json");
+    fs::write(&plain, r#"[{"author": "a", "content": "hi", "created_at": "2021-04-10T10:00:00+00:00"}]"#).unwrap();
+    assert!(!adapter.parse_file(&plain).unwrap()[0].meta.contains_key("bridges"));
 }

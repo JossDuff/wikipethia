@@ -35,6 +35,7 @@ Suggest more sources!
 | [vitalik.eth.limo](https://vitalik.eth.limo) | Vitalik's writing |
 | [EF blog](https://blog.ethereum.org) | Ethereum Foundation announcements and research |
 | [EF Mandate](https://ethereum.org/foundation/mandate/) | The Ethereum Foundation's statement of its role, principles, and commitments |
+| [Eth R&D Discord archive](https://github.com/ethereum/eth-rnd-archive) | Core-dev and post-quantum channels of the Eth R&D Discord, day by day |
 
 ## Quickstart: local
 
@@ -141,6 +142,8 @@ Every result carries a stable doc id, author, published date, and URL.
 
 Beyond ranked search, the MCP server answers exact spec identifiers directly: `lookup_spec` reads the indexed consensus-specs/EIP documents themselves and returns a constant's value or a spec function's Python body, per fork, with citations — no ranking involved, so a constant defined once in phase0 can't be drowned out by forum posts that mention it more often. Search can also be scoped to one source or fork (`scope: "consensusspecs/specs/electra"`).
 
+Day-to-day discussion from the Eth R&D Discord has its own tool, `search_chat`, optionally narrowed to one channel. It is kept out of `search_posts` on purpose: real-time chat is loud and recent, and mixed in it would crowd the specs and forum posts out of ordinary results. Chat shows where a debate stands, not what was decided.
+
 ## Licensing
 
 This repository's code is collectively [licensed](LICENSE) under the combined [Source Seppuku License](./licenses/LicenseRef-Seppuku), [Viral Public License](./licenses/LicenseRef-VPL), and [GNU Affero General Public License v3.0](./licenses/AGPL-3.0-only).
@@ -168,3 +171,4 @@ Every document, chunk, and search result also carries its `source`, so the corpu
 | [vitalik.eth.limo](https://vitalik.eth.limo) | [WTFPL](http://www.wtfpl.net/) |
 | [EF blog](https://blog.ethereum.org) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [EF Mandate](https://ethereum.org/foundation/mandate/) | ["Free for anyone to read, reinterpret, and remix, forever"](https://blog.ethereum.org/en/2026/03/13/ef-mandate) |
+| [Eth R&D Discord archive](https://github.com/ethereum/eth-rnd-archive) | — |

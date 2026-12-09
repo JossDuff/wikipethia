@@ -94,8 +94,13 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
     // OUR binary works. See `probe_tools_reachable`.
     probe_tools_reachable(config, &mcp_config, &out_dir)?;
 
-    let mut strict_total = 0.0;
-    let mut thread_total = 0.0;
+    // Two sets of means, as in the retrieval eval. Questions with a `scope`
+    // can only be answered from chat, through search_chat; folded into the
+    // main means they would move numbers every recorded baseline was taken
+    // without them — a model that never reaches for search_chat scores zero
+    // on each, with no change in retrieval at all.
+    let mut main = Means::default();
+    let mut scoped = Means::default();
     let mut cost_total = 0.0;
     let mut failures = 0usize;
     let mut tool_calls_total = 0usize;
@@ -107,19 +112,25 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
         }
         let answer = run.answer.as_deref().unwrap_or("");
         let (strict, thread) = grade(answer, urls);
-        strict_total += strict;
-        thread_total += thread;
+        match q.scope {
+            Some(_) => scoped.add(strict, thread),
+            None => main.add(strict, thread),
+        }
         cost_total += run.cost_usd;
         tool_calls_total += run.queries.len();
         let flag = if run.error.is_some() { "  [FAILED]" } else { "" };
+        let mark = q.scope.as_deref().map(|scope| format!("  [{scope}]")).unwrap_or_default();
         println!(
-            "  {strict:.2}   {thread:.2}  {:5}  ${:.2}  {}{flag}",
+            "  {strict:.2}   {thread:.2}  {:5}  ${:.2}  {}{mark}{flag}",
             run.queries.len(),
             run.cost_usd,
             q.question
         );
         let row = json!({
             "question": q.question,
+            // Absent from runs recorded before chat questions existed, which
+            // --regrade therefore reads as unscoped — as they all were.
+            "scope": q.scope,
             "expect": q.expect,
             "expect_any": q.expect_any,
             // Two keys, not one nested shape: `expected_urls` keeps the exact
@@ -137,7 +148,6 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
         fs::write(out_dir.join(format!("q{i:02}.json")), serde_json::to_string_pretty(&row)?)?;
     }
 
-    let n = questions.len() as f64;
     // A sweep in which nothing ever called the corpus measured the model's
     // pretraining, not this server. The pre-sweep probe should have caught
     // it, so reaching here means the tools went away mid-run — either way the
@@ -145,12 +155,17 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
     let valid = tool_calls_total > 0;
     let summary = json!({
         "model": config.model,
-        "questions": questions.len(),
+        // The unscoped questions and their means, under the keys they have
+        // always had: these are the numbers a baseline is compared on.
+        "questions": main.count,
         "failures": failures,
         "tool_calls": tool_calls_total,
         "valid": valid,
-        "strict_mean": strict_total / n,
-        "thread_mean": thread_total / n,
+        "strict_mean": main.strict(),
+        "thread_mean": main.thread(),
+        "scoped_questions": scoped.count,
+        "scoped_strict_mean": scoped.strict(),
+        "scoped_thread_mean": scoped.thread(),
         // A killed session's spend has no result event to report it, so
         // this is a floor, not an invoice, whenever failures > 0.
         "total_cost_usd_lower_bound": cost_total,
@@ -161,13 +176,21 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
         "\nagent-eval: strict {:.3}, thread {:.3} over {} questions — {} failed, \
          {tool_calls_total} tool calls, ${cost_total:.2}{cost_note} total ({}), \
          artifacts in {}",
-        strict_total / n,
-        thread_total / n,
-        questions.len(),
+        main.strict(),
+        main.thread(),
+        main.count,
         failures,
         config.model,
         out_dir.display()
     );
+    if scoped.count > 0 {
+        println!(
+            "scoped questions (answerable only from chat): strict {:.3}, thread {:.3} over {}",
+            scoped.strict(),
+            scoped.thread(),
+            scoped.count
+        );
+    }
     if !valid {
         bail!(
             "NOT A BASELINE: no question called the corpus even once, so these \
@@ -195,8 +218,8 @@ fn regrade(dir: &Path) -> anyhow::Result<()> {
     if entries.is_empty() {
         bail!("no q*.json artifacts in {}", dir.display());
     }
-    let mut strict_total = 0.0;
-    let mut thread_total = 0.0;
+    let mut main = Means::default();
+    let mut scoped = Means::default();
     println!("strict thread  question (regraded)");
     for path in &entries {
         let row: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
@@ -217,18 +240,52 @@ fn regrade(dir: &Path) -> anyhow::Result<()> {
                 .unwrap_or_default(),
         };
         let (strict, thread) = grade(answer, &urls);
-        strict_total += strict;
-        thread_total += thread;
+        match row["scope"].as_str() {
+            Some(_) => scoped.add(strict, thread),
+            None => main.add(strict, thread),
+        }
         println!("  {strict:.2}   {thread:.2}  {}", row["question"].as_str().unwrap_or("?"));
     }
-    let n = entries.len() as f64;
     println!(
         "\nregraded: strict {:.3}, thread {:.3} over {} questions",
-        strict_total / n,
-        thread_total / n,
-        entries.len()
+        main.strict(),
+        main.thread(),
+        main.count
     );
+    if scoped.count > 0 {
+        println!(
+            "scoped questions (answerable only from chat): strict {:.3}, thread {:.3} over {}",
+            scoped.strict(),
+            scoped.thread(),
+            scoped.count
+        );
+    }
     Ok(())
+}
+
+/// Running strict/thread totals for one group of questions.
+#[derive(Default)]
+struct Means {
+    strict_total: f64,
+    thread_total: f64,
+    count: usize,
+}
+
+impl Means {
+    fn add(&mut self, strict: f64, thread: f64) {
+        self.strict_total += strict;
+        self.thread_total += thread;
+        self.count += 1;
+    }
+
+    /// Zero for an empty group rather than NaN, which would not serialize.
+    fn strict(&self) -> f64 {
+        self.strict_total / self.count.max(1) as f64
+    }
+
+    fn thread(&self) -> f64 {
+        self.thread_total / self.count.max(1) as f64
+    }
 }
 
 struct RunOutcome {
@@ -707,6 +764,22 @@ fn thread_prefix(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scoped questions are tallied apart, so the main means stay the ones
+    /// recorded baselines were taken on; an empty group reads as zero, not
+    /// as a NaN that would fail to serialize into summary.json.
+    #[test]
+    fn the_two_groups_of_questions_keep_separate_means() {
+        let mut main = Means::default();
+        let mut scoped = Means::default();
+        main.add(1.0, 1.0);
+        main.add(0.5, 1.0);
+        scoped.add(0.0, 0.0);
+        assert_eq!((main.count, main.strict(), main.thread()), (2, 0.75, 1.0));
+        assert_eq!((scoped.count, scoped.strict(), scoped.thread()), (1, 0.0, 0.0));
+        let empty = Means::default();
+        assert_eq!((empty.strict(), empty.thread()), (0.0, 0.0));
+    }
 
     /// A child that dies before the handshake (the stale-binary case: a
     /// `wikipethia` without the `mcp` subcommand) must surface its own

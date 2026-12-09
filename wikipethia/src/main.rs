@@ -90,6 +90,9 @@ enum Command {
     /// Always fused — there is no CLI switch to run one arm alone, so an A/B
     /// of the two arms here is silently fused-vs-fused. `eval` is the surface
     /// that reports them separately.
+    ///
+    /// Searches what the `search_posts` tool searches: every source except
+    /// real-time chat. `--chat` searches what `search_chat` does instead.
     Search {
         query: String,
         /// Database file to search.
@@ -98,6 +101,9 @@ enum Command {
         /// Maximum number of documents returned.
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Search the Discord chat transcripts instead of everything else.
+        #[arg(long)]
+        chat: bool,
     },
     /// Compute embeddings for chunks that lack them. The first run downloads
     /// the model to the fastembed cache.
@@ -290,6 +296,9 @@ fn main() -> anyhow::Result<()> {
                 full,
                 full_listings: false,
                 force,
+                // Per source, and not known yet: `sync_sources` reads the
+                // flag for each one as it reaches it.
+                mirror_absent: false,
             };
             if let Some(topic_id) = topic {
                 let Some(source) = source.as_deref() else {
@@ -300,7 +309,7 @@ fn main() -> anyhow::Result<()> {
                 // "--topic" means anything for it.
                 let adapter = match entry.kind {
                     Kind::Discourse => manifest::discourse_adapter(entry),
-                    Kind::Repo | Kind::Feed | Kind::Page => bail!(
+                    Kind::Repo | Kind::Feed | Kind::Page | Kind::DiscordArchive => bail!(
                         "--topic only applies to discourse sources; {:?} is kind {:?} \
                          (every other kind refreshes wholesale — just run sync)",
                         entry.id,
@@ -340,7 +349,7 @@ fn main() -> anyhow::Result<()> {
             source,
             within_source,
         } => dedup(&db, threshold, source.as_deref(), within_source),
-        Command::Search { query, db, limit } => search(&query, &db, limit),
+        Command::Search { query, db, limit, chat } => search(&query, &db, limit, chat),
         Command::Status { db } => status(&db),
         // In stdio mode stdout is the MCP wire: this arm must reach `run`
         // without touching any of the CLI's stdout reporting, and nothing
@@ -540,6 +549,7 @@ fn announce_build_cost(selected: &[&manifest::Source]) {
     let repos = selected.iter().filter(|s| s.kind == Kind::Repo).count();
     let feeds = selected.iter().filter(|s| s.kind == Kind::Feed).count();
     let pages = selected.iter().filter(|s| s.kind == Kind::Page).count();
+    let archives = selected.iter().filter(|s| s.kind == Kind::DiscordArchive).count();
     if forums > 0 {
         println!(
             "  {forums} forum crawl{}: hours, at one request per second per host —",
@@ -560,6 +570,12 @@ fn announce_build_cost(selected: &[&manifest::Source]) {
     }
     if pages > 0 {
         println!("  {pages} page{}: seconds.", report::plural(pages));
+    }
+    if archives > 0 {
+        println!(
+            "  {archives} chat archive{}: over an hour, at one request per day file.",
+            report::plural(archives)
+        );
     }
     println!("  Safe to interrupt at any point; re-running resumes where it stopped.");
 }
@@ -624,6 +640,9 @@ fn sync_sources(
         // (see `mirror_rebuilt` for what counts, per kind).
         let mirror_absent = store.mirror_absent(&entry.id).unwrap_or(false);
         let mut per_source = *intent;
+        // Read by the one kind whose cost is a request per file, where "not
+        // on disk" must not mean "fetch it" on a downloaded corpus.
+        per_source.mirror_absent = mirror_absent;
         if mirror_absent && !intent.full && intent.full_listings {
             per_source.full_listings = false;
             if entry.kind == Kind::Discourse {
@@ -690,6 +709,11 @@ fn sync_sources(
 /// - A page is fetched once and then never again, so most Ok syncs fetch
 ///   nothing. It rebuilds its mirror exactly when it did fetch, and that is
 ///   the only time it returns an advanced checkpoint.
+/// - A Discord archive on a downloaded corpus fetches only the files that
+///   changed since the checkpoint — the whole point of carrying one — so an
+///   ordinary run leaves the mirror as partial as it found it. Only `--full`
+///   or `--force` stop trusting the checkpoint and fetch every file that is
+///   not on disk, and advancing is that walk's last act.
 ///
 /// `--limit` caps any walk to an arbitrary slice and clears nothing.
 fn mirror_rebuilt(kind: Kind, opts: &SyncIntent, advanced: bool) -> bool {
@@ -701,6 +725,7 @@ fn mirror_rebuilt(kind: Kind, opts: &SyncIntent, advanced: bool) -> bool {
         Kind::Feed => false,
         Kind::Discourse => opts.full,
         Kind::Page => advanced,
+        Kind::DiscordArchive => advanced && (opts.full || opts.force),
     }
 }
 
@@ -882,13 +907,35 @@ fn status(db: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn search(query: &str, db: &Path, limit: usize) -> anyhow::Result<()> {
+fn search(query: &str, db: &Path, limit: usize, chat: bool) -> anyhow::Result<()> {
     let store = Store::open_existing(db)?;
     if store.count()? == 0 {
         bail!("{} holds no documents — run `wikipethia build` first", db.display());
     }
+    // The terminal mirrors the two search tools, so what is seen here is
+    // what a client is served: chat on one side, everything else on the
+    // other, never mixed.
+    let stats = store.source_stats()?;
+    let chat_sources = wikipethia_mcp::chat_source_ids(&stats);
+    let excluded: Vec<String> = if chat {
+        if chat_sources.is_empty() {
+            bail!("{} holds no chat sources — nothing for --chat to search", db.display());
+        }
+        stats
+            .iter()
+            .map(|s| s.id.clone())
+            .filter(|id| !chat_sources.contains(id))
+            .collect()
+    } else {
+        chat_sources
+    };
     let query_vec = query_vector(&store, query)?;
-    let hits = store.hybrid_search(query, query_vec.as_deref(), limit)?;
+    let hits = store.hybrid_search_scoped(
+        query,
+        query_vec.as_deref(),
+        wikipethia_core::SearchFilter::excluding(&excluded),
+        limit,
+    )?;
     if hits.is_empty() {
         println!("no results");
         return Ok(());
@@ -937,7 +984,7 @@ fn dedup(
         // Deep enough that a cross-source duplicate can't hide behind a
         // cluster of same-source near-neighbors (series parts, revisions) —
         // the same-source filter below runs AFTER this cut.
-        let Some(hits) = store.similar_docs(id, 25)? else {
+        let Some(hits) = store.similar_docs(id, 25, &[])? else {
             continue; // below the embed floor — undedupable, fine
         };
         let anchor_source = id.split('/').next().unwrap_or_default();
@@ -1163,6 +1210,15 @@ fn index_with(
                  pass; `wikipethia sync --full --source {}` rebuilds the mirror",
                 entry.id, entry.id
             );
+        } else if !adapter.mirror_complete() {
+            // An interrupted or `--limit`ed sync leaves a slice of the
+            // source on disk. What is there has been indexed above; what is
+            // not there is not evidence of anything.
+            eprintln!(
+                "index {}: the raw mirror is incomplete (a sync has not run to its end) — \
+                 skipping the deletion pass; `wikipethia sync --source {}` finishes it",
+                entry.id, entry.id
+            );
         } else if counts.errors == 0 {
             for id in store.doc_ids(Some(&entry.id))? {
                 if !seen_ids.contains(&id) {
@@ -1376,6 +1432,14 @@ mod tests {
         // which is every sync a downloaded corpus ever runs.
         assert!(mirror_rebuilt(Kind::Page, &plain, true));
         assert!(!mirror_rebuilt(Kind::Page, &plain, false));
+
+        // An archive's ordinary run on a downloaded corpus fetches only what
+        // changed, so advancing proves nothing about the mirror.
+        assert!(!mirror_rebuilt(Kind::DiscordArchive, &plain, true));
+        assert!(mirror_rebuilt(Kind::DiscordArchive, &full, true));
+        assert!(!mirror_rebuilt(Kind::DiscordArchive, &full, false));
+        let forced = SyncIntent { force: true, ..SyncIntent::default() };
+        assert!(mirror_rebuilt(Kind::DiscordArchive, &forced, true));
 
         // --limit caps any walk to an arbitrary slice.
         assert!(!mirror_rebuilt(Kind::Discourse, &limited, true));

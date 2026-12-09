@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use wikipethia_core::{Document, Store, parse_topic};
+use wikipethia_core::{Document, SearchFilter, Store, parse_topic};
 use serde_json::{Map, Value};
 
 const BASE: &str = "https://ethresear.ch";
@@ -146,12 +146,12 @@ fn scope_restricts_to_an_id_prefix_without_consuming_slots() {
     // Unscoped sees both; a source scope sees one; a deeper prefix works;
     // a prefix matching nothing is empty, not an error.
     assert_eq!(store.search("zorquat", 10).unwrap().len(), 2);
-    let hits = store.search_scoped("zorquat", Some("eips"), 10).unwrap();
+    let hits = store.search_scoped("zorquat", SearchFilter::scoped("eips"), 10).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].doc_id, "eips/eip-1");
-    let hits = store.search_scoped("zorquat", Some("ethmagicians/post/"), 10).unwrap();
+    let hits = store.search_scoped("zorquat", SearchFilter::scoped("ethmagicians/post/"), 10).unwrap();
     assert_eq!(hits.len(), 1);
-    assert!(store.search_scoped("zorquat", Some("ethresearch"), 10).unwrap().is_empty());
+    assert!(store.search_scoped("zorquat", SearchFilter::scoped("ethresearch"), 10).unwrap().is_empty());
 }
 
 #[test]
@@ -283,7 +283,7 @@ fn wording_store() -> Store {
 /// `(term, absent_words)` per unmatched term.
 fn unmatched(store: &Store, query: &str) -> Vec<(String, Vec<String>)> {
     store
-        .unmatched_terms(query)
+        .unmatched_terms(query, &[])
         .unwrap()
         .into_iter()
         .map(|u| (u.term, u.absent_words))
@@ -396,18 +396,18 @@ fn unmatched_terms_reports_a_wrapped_word_as_the_word() {
 fn unmatched_terms_bounds_the_work_a_query_can_ask_for() {
     let store = wording_store();
     let many_terms: String = (0..500).map(|i| format!("zq{i} ")).collect();
-    assert_eq!(store.unmatched_terms(&many_terms).unwrap().len(), 32);
+    assert_eq!(store.unmatched_terms(&many_terms, &[]).unwrap().len(), 32);
 
     // One token of 500 joined words: the first 64 are probed, no more.
     let joined: String = (0..500).map(|i| format!("zq{i}")).collect::<Vec<_>>().join("-");
-    let found = store.unmatched_terms(&joined).unwrap();
+    let found = store.unmatched_terms(&joined, &[]).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].absent_words.len(), 64);
 
     // A long quoted sentence is still checked to its last word.
     let sentence = "\"the technical committee reviewed blob duties under one pillar of the \
                     design that validators stay cheap to wexlurb\"";
-    assert_eq!(store.unmatched_terms(sentence).unwrap()[0].absent_words, ["wexlurb"]);
+    assert_eq!(store.unmatched_terms(sentence, &[]).unwrap()[0].absent_words, ["wexlurb"]);
 }
 
 #[test]
@@ -440,9 +440,90 @@ fn unmatched_terms_never_errors_on_hostile_queries() {
         "title:technical \"col:\"\"x\"",
         "technical\u{0}pillar \"wex\u{0}lurb\"",
     ] {
-        store.unmatched_terms(query).unwrap();
+        store.unmatched_terms(query, &[]).unwrap();
         // The same NUL used to fail the search itself: SQLite reads the
         // MATCH string as a C string and found the quote unterminated.
         store.search(query, 5).unwrap();
     }
+}
+
+/// The reason exclusion lives in the store and not in whoever renders the
+/// results: a search gathers a fixed number of candidates, so a loud source
+/// filtered out *afterwards* has already taken the places the documents
+/// behind it needed.
+#[test]
+fn an_excluded_source_takes_no_candidate_slots() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut docs: Vec<Document> = (0..60)
+        .map(|day| {
+            let mut chat = doc(&format!("chat/day-{day}"), "zorquat zorquat zorquat, all day");
+            chat.source = "chat".to_string();
+            chat.title = format!("#channel — day {day}");
+            chat
+        })
+        .collect();
+    let mut spec = doc(
+        "eips/eip-1",
+        &format!("The zorquat mechanism. {}", "Specification text. ".repeat(40)),
+    );
+    spec.source = "eips".to_string();
+    spec.title = "EIP-1: The mechanism".to_string();
+    docs.push(spec);
+    // A source whose id merely starts the same way is a different source.
+    let mut other = doc("chat2/note", "one zorquat note");
+    other.source = "chat2".to_string();
+    other.title = "A note".to_string();
+    docs.push(other);
+    store.upsert(&docs).unwrap();
+
+    // Unfiltered, the sixty days are all anyone sees.
+    let ids = |hits: Vec<wikipethia_core::SearchHit>| -> Vec<String> {
+        hits.into_iter().map(|hit| hit.doc_id).collect()
+    };
+    let unfiltered = ids(store.search("zorquat", 10).unwrap());
+    assert!(unfiltered.iter().all(|id| id.starts_with("chat/")), "{unfiltered:?}");
+
+    let exclude = vec!["chat".to_string()];
+    let mut kept = ids(store
+        .search_scoped("zorquat", SearchFilter::excluding(&exclude), 10)
+        .unwrap());
+    kept.sort();
+    assert_eq!(kept, ["chat2/note", "eips/eip-1"]);
+    // Even at a limit of one, the place goes to a document that is allowed.
+    let top = ids(store
+        .search_scoped("zorquat", SearchFilter::excluding(&exclude), 1)
+        .unwrap());
+    assert_eq!(top.len(), 1);
+    assert!(!top[0].starts_with("chat/"));
+
+    // Scope and exclusion compose; asking for both of one source is empty.
+    let both = SearchFilter { scope: Some("chat/"), exclude_sources: &exclude };
+    assert!(store.search_scoped("zorquat", both, 10).unwrap().is_empty());
+    let scoped = SearchFilter { scope: Some("eips"), exclude_sources: &exclude };
+    assert_eq!(ids(store.search_scoped("zorquat", scoped, 10).unwrap()), ["eips/eip-1"]);
+}
+
+/// A word that occurs only in a source the search never returns is absent as
+/// far as that search goes. Reporting it present would silence the notice
+/// for the typos and foreign vocabulary it exists to catch.
+#[test]
+fn a_word_found_only_in_an_excluded_source_is_reported_absent() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut chat = doc("chat/day-1", "one moemnt, maybe my audio");
+    chat.source = "chat".to_string();
+    let mut spec = doc("eips/eip-1", "the audio precompile");
+    spec.source = "eips".to_string();
+    store.upsert(&[chat, spec]).unwrap();
+    let exclude = vec!["chat".to_string()];
+
+    // Corpus-wide the typo exists; for a search that excludes chat it does not.
+    assert!(store.unmatched_terms("moemnt", &[]).unwrap().is_empty());
+    let found = store.unmatched_terms("moemnt", &exclude).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].absent_words, ["moemnt"]);
+    // A word the remaining sources do hold is still found, even though its
+    // first match may be in the excluded one.
+    assert!(store.unmatched_terms("audio", &exclude).unwrap().is_empty());
+    // And excluding a source that merely starts the same way hides nothing.
+    assert!(store.unmatched_terms("moemnt", &["cha".to_string()]).unwrap().is_empty());
 }

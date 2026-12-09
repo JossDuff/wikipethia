@@ -24,6 +24,7 @@ use wikipethia_core::Store;
 use wikipethia_embed::FastEmbedder;
 
 use tools::CorpusServer;
+pub use tools::{CHAT_TIER, chat_source_ids};
 
 /// Serve the corpus over MCP until the client disconnects (stdio) or a
 /// shutdown signal arrives (HTTP). Synchronous on purpose: the CLI binary

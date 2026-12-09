@@ -431,8 +431,12 @@ fn a_checkpoint_survives_its_json_round_trip() {
         head_sha: "abc123".into(),
         config_fingerprint: "main|eips|md".into(),
         page_url: "https://example.org/page.md".into(),
+        blobs: [("pq-cl/2026-11-24.json".to_string(), "25577ffe".to_string())].into(),
     };
     assert_eq!(SyncState::from_json(&state.to_json()), state);
+    // The map is left out when empty, so checkpoints of every other kind
+    // keep the shape they were stored with.
+    assert!(!SyncState::default().to_json().contains("blobs"));
 }
 
 #[test]

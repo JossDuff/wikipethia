@@ -4,7 +4,8 @@
 
 A curated, local corpus of Ethereum research and standards with hybrid search,
 exposed to LLM clients over MCP. Sources are declared in `sources.toml` and
-fetched by pluggable adapters (`discourse`, `repo`, `feed`, `page`).
+fetched by pluggable adapters (`discourse`, `repo`, `feed`, `page`,
+`discord_archive`).
 
 Two uses, both first-class: **research recall** over nine years of
 ethresear.ch and EthMagicians (what was argued, by whom, and when it was
@@ -74,7 +75,7 @@ wikipethia status                      # last full update, docs/vectors per sour
 wikipethia sync   [--source <id>] [--limit N] [--full] [--force] [--db <path>]
 wikipethia index  [--source <id>] [--force]
 wikipethia embed  [--force]
-wikipethia search "<query>" [--limit N]
+wikipethia search "<query>" [--limit N] [--chat]   # --chat: the Discord transcripts instead
 wikipethia dedup  [--threshold 0.95] [--source <id>]
 wikipethia eval                        # retrieval: recall@10
 wikipethia agent-eval [--limit N] [--model haiku]
@@ -177,6 +178,18 @@ definition — spec documents lose to forum volume in free-text search, and no
 weighting has fixed that. Long documents page through `get_post_context`'s
 `offset`: an 8k cap against a 78k-char EIP hides most of it otherwise.
 
+Chat is kept apart for the same reason. The Eth R&D Discord archive (tier
+`chat`) is reachable only through `search_chat`. `search_posts`,
+`find_similar`, the CLI's `search`, and unscoped eval questions all exclude
+chat-tier sources: a day of chat is short, recent, and dense with exactly the
+tokens a protocol question uses, so mixed in it buries the EIP or spec the
+question was about. The exclusion is applied while candidates are gathered
+(`SearchFilter` in the store), never to finished results — search keeps 50
+candidates per arm, and a source filtered out afterwards has already taken
+the places of the documents behind it. Chat sources are named by tier, as
+spec sources are for `lookup_spec`; no source id is hard-coded. `search_chat`
+is offered only when the corpus holds a chat-tier source.
+
 ## Evals
 
 `tests/eval/questions.toml` holds questions paired with the post IDs that should
@@ -193,6 +206,11 @@ Two ways to express what should surface, and the difference is load-bearing:
   well — a mechanism's EthMagicians thread, its EIP, and its consensus spec
   are one answer in three places, and demanding a specific one measures
   nothing but which we happened to write down.
+
+A question whose answer lives in chat sets `scope = "ethrnd"`: it is searched
+the way `search_chat` searches, and scored in a mean of its own. Unscoped
+questions are searched the way `search_posts` does, chat excluded, and theirs
+is the mean every recorded baseline refers to.
 
 Widening an expect changes the ruler, so a score that moves because of it is
 **not** an improvement — say so explicitly when reporting. And only add

@@ -14,9 +14,12 @@
 # kind: which adapter fetches and parses it. "discourse" walks a forum;
 #       "repo" snapshots a GitHub repository (tarball over HTTPS — the
 #       ROADMAP's "git adapter", no git involved); "feed" walks an RSS feed
-#       and fetches each article; "page" fetches one Markdown document.
+#       and fetches each article; "page" fetches one Markdown document;
+#       "discord_archive" reads chosen channels of the Eth R&D Discord
+#       archive, one document per channel per day.
 # url:  the forum/repo/feed URL, no trailing slash. For a page, the
-#       Markdown file itself.
+#       Markdown file itself. For a discord_archive, the archive's GitHub
+#       repository.
 # tier: opaque source-quality label carried on every search result.
 #
 # repo kinds only:
@@ -38,6 +41,13 @@
 # `url`, or run `wikipethia sync --force --source <id>`, to fetch it again.
 # A page must also be the only page or crawled source on its host.
 #   author:    optional byline.
+#
+# discord_archive kinds only:
+#   branch: the branch to read, and the one every citation links to.
+#   paths:  channel directories at the archive's root, one name each. A
+#           channel's threads (`<channel>/_threads/…`) come with it; its
+#           attachments do not. Document URLs and dates come from the
+#           archive's own layout, so there is no `doc_url` to set.
 
 [[sources]]
 id = "ethresearch"
@@ -187,3 +197,45 @@ doc_url = "https://ethereum.org/foundation/mandate/"
 published = "2026-03-13"
 author = "Ethereum Foundation"
 tier = "foundation"
+
+[[sources]]
+# The Eth R&D Discord — where protocol work is argued day to day, months
+# before any of it becomes a forum post or an EIP. EF DevOps archives the
+# server to this repository about hourly.
+#
+# Tier "chat": unedited, real-time discussion. It shows where a debate
+# stands, not what was decided, and the tool descriptions say so.
+#
+# Channels, not the whole server (170 of them). The first five are the
+# post-quantum channels — `post-quantum` is the predecessor that went quiet
+# in 2026-09 when the other four were split out. The rest were chosen by
+# measurement, 2026-12-09: over the previous 90 days, 119 of the 141
+# messages mentioning post-quantum terms OUTSIDE those five were in these
+# five. `interop`, the busiest channel on the server, had 5; it is devnet
+# operations and stays out.
+#
+# No message has an id or a URL in the archive, and the median message is
+# under 150 characters, so the document is a channel day (or a thread day),
+# cited at its file on GitHub.
+#
+# Known gap: for about a week before 2026-10-09 the archive wrote threads
+# as top-level directories (`ACDE_247`, `Slashing_builder_payment_edge_case`)
+# instead of under `<channel>/_threads/`. Thirteen of those belong to these
+# channels — 36 files, 423 messages — and are not ingested.
+id = "ethrnd"
+kind = "discord_archive"
+url = "https://github.com/ethereum/eth-rnd-archive"
+branch = "master"
+paths = [
+  "pq-general",
+  "pq-el",
+  "pq-cl",
+  "pq-networking",
+  "post-quantum",
+  "8141-frames",
+  "7805-focil",
+  "allcoredevs",
+  "consensus-dev",
+  "execution-dev",
+]
+tier = "chat"

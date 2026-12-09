@@ -46,7 +46,13 @@ pub fn run(cfg: &Config) -> anyhow::Result<()> {
     // the expensive way against a checkpoint-less snapshot. Repos and feeds
     // are exempt: their refetch cost is mirror-driven, not checkpoint-driven.
     // (This is also why publish runs from the clone: it reads sources.toml.)
-    for source in Manifest::load()?.sources.iter().filter(|s| s.kind == Kind::Discourse) {
+    // A Discord archive is on the forums' side of that line: a request per
+    // file, and a checkpoint that says which files the documents reflect.
+    for source in Manifest::load()?
+        .sources
+        .iter()
+        .filter(|s| matches!(s.kind, Kind::Discourse | Kind::DiscordArchive))
+    {
         if store.checkpoint(&source.id)?.is_none() {
             bail!(
                 "no sync checkpoint recorded for {} — run `wikipethia update` once before \

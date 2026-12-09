@@ -28,6 +28,7 @@
 //! The checkpoint still bounds a bare `sync`, which is the cheap path when
 //! you only want recent activity.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -94,6 +95,14 @@ pub struct SyncState {
     /// Page: the URL the document on record was fetched from. A page is
     /// fetched once; this is what says it has been — see [`crate::page`].
     pub page_url: String,
+    /// Discord archive: repo-relative path → git blob hash of every file the
+    /// last complete sync accounted for. Unlike a repo's tarball, this kind
+    /// costs a request per file, so a downloaded corpus (no raw mirror) needs
+    /// to know which files its documents already reflect — see
+    /// [`crate::discord_archive`]. Left out of the JSON when empty, so no
+    /// other kind's stored checkpoint changes shape.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub blobs: BTreeMap<String, String>,
 }
 
 impl SyncState {
@@ -107,7 +116,7 @@ impl SyncState {
     }
 
     pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("a struct of strings always serializes")
+        serde_json::to_string(self).expect("strings and a map of strings always serialize")
     }
 }
 
@@ -159,6 +168,13 @@ pub struct SyncIntent {
     /// say. The recovery path for edits made in place, which upstream
     /// activity timestamps do not reflect.
     pub force: bool,
+    /// The corpus was downloaded: its documents exist, the raw files they
+    /// were parsed from do not. Set per source by the CLI, which owns the
+    /// flag. Only a kind whose cost is a request per file reads it — there,
+    /// "not on disk" must not mean "fetch it", or a downloader's first
+    /// update refetches the whole source. `full` and `force` override it,
+    /// which is how the mirror gets rebuilt on purpose.
+    pub mirror_absent: bool,
 }
 
 pub struct SyncOptions {

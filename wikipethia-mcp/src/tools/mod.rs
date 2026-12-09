@@ -5,10 +5,11 @@
 
 pub mod format;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use wikipethia_core::{CoreError, Embedder, Store, spec};
+use wikipethia_core::store::SourceStats;
+use wikipethia_core::{CoreError, Embedder, SearchFilter, SearchHit, Store, spec};
 use wikipethia_embed::FastEmbedder;
 use rmcp::{
     ErrorData, ServerHandler,
@@ -22,7 +23,8 @@ use serde_json::Value;
 
 use format::{
     FUNCTION_MAX_CHARS, INDEX_EXCERPT_CHARS, MAX_CONTEXT, MAX_DEFINITIONS, MAX_LIMIT,
-    NEIGHBOR_MAX_CHARS, OP_MAX_CHARS, REPLY_PAGE, RESULT_EXCERPT_CHARS, absent_notice, citation,
+    NEIGHBOR_MAX_CHARS, OP_MAX_CHARS, REPLY_PAGE, RESULT_EXCERPT_CHARS, absent_notice,
+    absent_notice_for, citation,
     date, excerpt, fork_label, post_label, spec_status, truncate_block, window,
 };
 
@@ -121,6 +123,36 @@ pub struct CorpusServer {
     tool_router: ToolRouter<Self>,
 }
 
+/// The numbered result list shared by search_posts and search_chat: title,
+/// citation (doc_id, author, date, tier, URL), and the matching excerpt.
+fn render_hits(store: &Store, hits: &[SearchHit]) -> String {
+    let mut out = String::new();
+    for (i, hit) in hits.iter().enumerate() {
+        let label = store
+            .get(&hit.doc_id)
+            .ok()
+            .flatten()
+            .map(|d| post_label(&d.meta))
+            .filter(|l| !l.is_empty())
+            .map(|l| format!(" — {l}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "\n{}. {}{label}\n   {}\n   {}\n",
+            i + 1,
+            hit.title,
+            citation(
+                &hit.doc_id,
+                hit.author.as_deref(),
+                &hit.published,
+                hit.tier.as_deref(),
+                &hit.url
+            ),
+            excerpt(&hit.snippet, RESULT_EXCERPT_CHARS + 50),
+        ));
+    }
+    out
+}
+
 fn internal(e: CoreError) -> ErrorData {
     ErrorData::internal_error(e.to_string(), None)
 }
@@ -198,6 +230,19 @@ pub struct GetPostContextParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct SearchChatParams {
+    /// What to look for: a topic, an EIP number, a devnet or client name, a
+    /// participant's handle. Free text; exact tokens and natural-language
+    /// questions both work.
+    pub query: String,
+    /// Restrict to one Discord channel, by its name without the "#", e.g.
+    /// "pq-cl". Omit to search every indexed channel.
+    pub channel: Option<String>,
+    /// Maximum documents returned. Default 10, max 50.
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct FindSimilarParams {
     /// doc_id of the reference post, e.g. "ethresearch/post/1249".
     pub doc_id: String,
@@ -205,11 +250,84 @@ pub struct FindSimilarParams {
     pub limit: Option<usize>,
 }
 
+/// The manifest tier of real-time chat sources (the Eth R&D Discord
+/// archive). The one tier besides "spec" this server reads meaning into:
+/// chat is searched by `search_chat` and by nothing else.
+///
+/// Chat days are short, recent, and dense with exactly the tokens a protocol
+/// question uses, so mixed into `search_posts` they bury the EIP or the spec
+/// the question was about — the same failure `lookup_spec` exists for, with
+/// forum posts in the role of the loud source. No weighting fixed that one
+/// either. And "what is being said" is a different question from "what was
+/// decided": a separate tool makes a model ask it on purpose.
+pub const CHAT_TIER: &str = "chat";
+
+/// The ids of the corpus's chat-tier sources — one definition of "which
+/// sources are chat" for the server, the CLI's `search`, and the eval.
+pub fn chat_source_ids(stats: &[SourceStats]) -> Vec<String> {
+    stats
+        .iter()
+        .filter(|s| s.tier.as_deref() == Some(CHAT_TIER))
+        .map(|s| s.id.clone())
+        .collect()
+}
+
+/// The corpus's chat, as the tools need to see it.
+#[derive(Debug, Default)]
+struct ChatIndex {
+    /// Chat-tier source ids: what `search_posts` and `find_similar` exclude.
+    sources: Vec<String>,
+    /// Every other indexed source: what `search_chat` excludes.
+    others: Vec<String>,
+    /// Channel name → the chat source holding it. A channel is the second
+    /// segment of a chat document's id (`ethrnd/pq-cl/2026-11-24`).
+    channels: BTreeMap<String, String>,
+}
+
+impl ChatIndex {
+    fn build(store: &Store, stats: &[SourceStats]) -> Result<Self, CoreError> {
+        let sources = chat_source_ids(stats);
+        let others = stats
+            .iter()
+            .map(|s| s.id.clone())
+            .filter(|id| !sources.contains(id))
+            .collect();
+        let mut channels = BTreeMap::new();
+        for source in &sources {
+            for id in store.doc_ids(Some(source))? {
+                if let Some(channel) = id.split('/').nth(1) {
+                    channels.entry(channel.to_string()).or_insert_with(|| source.clone());
+                }
+            }
+        }
+        Ok(Self { sources, others, channels })
+    }
+
+    fn channel_list(&self) -> String {
+        self.channels.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Whether a `search_posts` scope points into chat — by whole source id,
+    /// so a scope of "ethrnd2" is not taken for "ethrnd".
+    fn holds_scope(&self, scope: &str) -> bool {
+        let source = scope.split('/').next().unwrap_or(scope);
+        self.sources.iter().any(|id| id == source)
+    }
+}
+
+/// The one line that tells a model chat exists and is elsewhere. On every
+/// `search_posts` response when the corpus holds chat: a rule that lives
+/// only in a tool description does not survive a long session, and a model
+/// that never calls `search_chat` cannot answer "what is the latest on…".
+const CHAT_POINTER: &str = "Not searched here: Eth R&D Discord chat. For what is being \
+                            discussed now, call search_chat with the same query.";
+
 #[tool_router(router = tool_router)]
 impl CorpusServer {
     pub fn new(store: Store, embedder: Option<FastEmbedder>) -> Result<Self, CoreError> {
         let count = store.count()?;
         let stats = store.source_stats()?;
+        let chat = ChatIndex::build(&store, &stats)?;
         let per_source = stats
             .iter()
             .map(|s| {
@@ -260,18 +378,61 @@ impl CorpusServer {
              holding it. When the corpus has nothing relevant, say so and fall \
              back to web search."
         );
+        // Said only when it is true of this corpus: the same binary serves
+        // snapshots published before the Discord archive was a source, and
+        // instructions describing a tool that is not offered teach a model
+        // to look for it. Keep the wording in step with search_chat's.
+        if !chat.sources.is_empty() {
+            instructions.push_str(&format!(
+                " Discord chat is searched separately: search_chat covers day-by-day \
+                 transcripts of Eth R&D Discord channels ({}) — unedited, real-time \
+                 discussion. Use it for what is being discussed now, who holds which \
+                 position, or anything too recent to have reached a forum post or an \
+                 EIP; search_posts and find_similar never return chat. Chat shows \
+                 where a debate stands, not what was decided — before calling \
+                 something settled, confirm it in an EIP, a spec, or AllCoreDevs \
+                 notes, and say so when chat is the only source.",
+                chat.channel_list()
+            ));
+        }
         if embedder.is_none() {
             instructions.push_str(
                 " Note: no embeddings indexed — ranking is currently lexical-only; \
                  run `wikipethia embed` to fix.",
             );
         }
+        // A tool for something the corpus does not hold is worse than no
+        // tool: its description is in every client's context either way.
+        let mut tool_router = Self::tool_router();
+        if chat.sources.is_empty() {
+            tool_router.remove_route("search_chat");
+        }
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
             embedder: embedder.map(Arc::new),
             instructions: instructions.into(),
-            tool_router: Self::tool_router(),
+            tool_router,
         })
+    }
+
+    /// Which sources are chat, read from the corpus for this request.
+    ///
+    /// Not cached at startup, though the instructions and the tool list are:
+    /// those are fixed for a session by the protocol, this is not. `update`
+    /// writes to the database under a running server, and a server that
+    /// decided once would go on serving a newly indexed chat source through
+    /// search_posts until someone restarted it. The cost is one grouped
+    /// index scan and one id listing, milliseconds beside the search.
+    fn chat_index(&self, store: &Store) -> Result<ChatIndex, ErrorData> {
+        let stats = store.source_stats().map_err(internal)?;
+        ChatIndex::build(store, &stats).map_err(internal)
+    }
+
+    /// Whether this session was offered search_chat. False on a server that
+    /// started before any chat was indexed, where pointing at the tool
+    /// would be pointing at nothing.
+    fn offers_search_chat(&self) -> bool {
+        self.tool_router.has_route("search_chat")
     }
 
     fn store(&self) -> MutexGuard<'_, Store> {
@@ -316,17 +477,50 @@ impl CorpusServer {
                 None,
             ));
         }
+        // Chat has its own tool. A scope into it comes from a model that
+        // learned the doc-id shape from a search_chat result; "no results"
+        // would read as "no such chat", so say where to ask instead.
+        let chat = self.chat_index(&self.store())?;
+        if let Some(scope) = p.scope.as_deref().filter(|scope| chat.holds_scope(scope)) {
+            if !self.offers_search_chat() {
+                return Ok(format!(
+                    "{scope:?} is Eth R&D Discord chat, which search_posts does not \
+                     search. It was indexed after this server started; search_chat \
+                     becomes available when the server is restarted."
+                ));
+            }
+            let channel = scope
+                .split('/')
+                .nth(1)
+                .filter(|channel| chat.channels.contains_key(*channel))
+                .map(|channel| format!(" and channel: {channel:?}"))
+                .unwrap_or_default();
+            return Ok(format!(
+                "{scope:?} is Eth R&D Discord chat, which search_posts does not search. \
+                 Call search_chat with query: {:?}{channel}.",
+                p.query
+            ));
+        }
+        let point_at_chat = !chat.sources.is_empty() && self.offers_search_chat();
         let query_vec = match &self.embedder {
             Some(embedder) => Some(embedder.embed_query(&p.query).map_err(internal)?),
             None => None,
         };
         let store = self.store();
+        // Chat never competes here — excluded while candidates are gathered,
+        // not filtered from the results (see `SearchFilter`).
+        let filter = SearchFilter {
+            scope: p.scope.as_deref(),
+            exclude_sources: &chat.sources,
+        };
         let hits = store
-            .hybrid_search_scoped(&p.query, query_vec.as_deref(), p.scope.as_deref(), limit)
+            .hybrid_search_scoped(&p.query, query_vec.as_deref(), filter, limit)
             .map_err(internal)?;
         // Which of the query's terms matched nothing as written. Advisory:
         // a probe that fails costs the notice, never a search that worked.
-        let unmatched = store.unmatched_terms(&p.query).unwrap_or_default();
+        // Probed against what this search can return: a word that occurs
+        // only in chat is absent here, and must be reported so.
+        let unmatched = store.unmatched_terms(&p.query, &chat.sources).unwrap_or_default();
         let notice = absent_notice(&unmatched);
         let word_is_nowhere = unmatched.iter().any(|term| !term.absent_words.is_empty());
         if hits.is_empty() {
@@ -361,6 +555,12 @@ impl CorpusServer {
                 }
                 return Ok(out);
             }
+            // Nothing here does not mean nothing in chat, which this search
+            // left out on purpose.
+            let chat = match point_at_chat {
+                true => format!("\n{CHAT_POINTER}"),
+                false => String::new(),
+            };
             return Ok(match &notice {
                 // The notice says what to do about the terms. "Try different
                 // key terms" beside it would restart the loop it exists to end.
@@ -368,14 +568,14 @@ impl CorpusServer {
                     "No results in the corpus for {:?}.\n{notice}\nCoverage is a \
                      curated slice of the indexed sources (research forums, EIP/ERC and \
                      consensus specs, core-dev blogs) — fall back to web search for \
-                     what it does not hold.",
+                     what it does not hold.{chat}",
                     p.query
                 ),
                 None => format!(
                     "No results in the corpus for {:?}. Coverage is a curated slice of \
                      the indexed sources (research forums, EIP/ERC and consensus specs, \
                      core-dev blogs) — try different key terms, or fall back to web \
-                     search.",
+                     search.{chat}",
                     p.query
                 ),
             });
@@ -389,33 +589,118 @@ impl CorpusServer {
             out.push_str(notice);
             out.push('\n');
         }
-        for (i, hit) in hits.iter().enumerate() {
-            let label = store
-                .get(&hit.doc_id)
-                .ok()
-                .flatten()
-                .map(|d| post_label(&d.meta))
-                .filter(|l| !l.is_empty())
-                .map(|l| format!(" — {l}"))
-                .unwrap_or_default();
-            out.push_str(&format!(
-                "\n{}. {}{label}\n   {}\n   {}\n",
-                i + 1,
-                hit.title,
-                citation(
-                    &hit.doc_id,
-                    hit.author.as_deref(),
-                    &hit.published,
-                    hit.tier.as_deref(),
-                    &hit.url
-                ),
-                excerpt(&hit.snippet, RESULT_EXCERPT_CHARS + 50),
-            ));
-        }
+        out.push_str(&render_hits(&store, &hits));
         out.push_str(
             "\nNext: get_post_context(doc_id) for the full text (with thread context \
              for forum posts); get_topic(doc_id) for a whole forum discussion; \
              find_similar(doc_id) for related work.",
+        );
+        if point_at_chat {
+            out.push('\n');
+            out.push_str(CHAT_POINTER);
+        }
+        if self.embedder.is_none() {
+            out.push_str(
+                "\nnote: corpus has no vector index — ranking is lexical-only \
+                 (run `wikipethia embed`).",
+            );
+        }
+        Ok(out)
+    }
+
+    #[tool(
+        name = "search_chat",
+        description = "Search day-by-day transcripts of Eth R&D Discord channels — where core developers and researchers argue protocol work in real time, weeks or months before it reaches a forum post, an EIP, or AllCoreDevs notes. Use it for what is being discussed now: the current state of a debate, who holds which position, what client teams reported from a devnet, or anything too recent for search_posts to hold. search_posts never returns chat, so a question about the latest discussion needs this tool as well. Pass channel to stay within one channel (the server instructions list them). Each result is one day of one channel or thread, with a doc_id, date, tier \"chat\" and a citable URL; get_post_context(doc_id) returns the full day. Chat is unedited and real-time: it shows where a debate stands, not what was decided — before calling something settled, confirm it with search_posts in an EIP, a spec, or AllCoreDevs notes, and say so when chat is the only source. Forward-looking dates in chat are projections as of the day they were written."
+    )]
+    async fn search_chat(
+        &self,
+        Parameters(p): Parameters<SearchChatParams>,
+    ) -> Result<String, ErrorData> {
+        // Blocking work off the async workers — see search_posts.
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.search_chat_impl(p))
+            .await
+            .map_err(join_error)?
+    }
+
+    fn search_chat_impl(&self, p: SearchChatParams) -> Result<String, ErrorData> {
+        let limit = p.limit.unwrap_or(10).clamp(1, MAX_LIMIT);
+        let chat = &self.chat_index(&self.store())?;
+        // Not reachable through a client — the tool is not offered without
+        // chat — but an answer beats a confusing empty search if it is.
+        if chat.sources.is_empty() {
+            return Ok("This corpus holds no Discord chat. search_posts covers \
+                       everything it does hold."
+                .to_string());
+        }
+        // A channel is matched whole. The scope ends in a slash so that
+        // "pq-el" cannot reach into a channel named "pq-el-testing".
+        let channel = p.channel.as_deref().map(|c| c.trim().trim_start_matches('#'));
+        let scope = match channel {
+            None => None,
+            Some("") => {
+                return Err(ErrorData::invalid_params(
+                    "channel must be a channel name — omit it entirely to search \
+                     every indexed channel",
+                    None,
+                ));
+            }
+            Some(channel) => match chat.channels.get(channel) {
+                Some(source) => Some(format!("{source}/{channel}/")),
+                None => {
+                    return Ok(format!(
+                        "No indexed Discord channel is called {channel:?}. Indexed \
+                         channels: {}. Omit channel to search all of them.",
+                        chat.channel_list()
+                    ));
+                }
+            },
+        };
+        let within = channel.map(|c| format!(" in #{c}")).unwrap_or_default();
+        let query_vec = match &self.embedder {
+            Some(embedder) => Some(embedder.embed_query(&p.query).map_err(internal)?),
+            None => None,
+        };
+        let store = self.store();
+        // The mirror image of search_posts: everything that is not chat is
+        // excluded, which holds for any number of chat sources.
+        let filter = SearchFilter {
+            scope: scope.as_deref(),
+            exclude_sources: &chat.others,
+        };
+        let hits = store
+            .hybrid_search_scoped(&p.query, query_vec.as_deref(), filter, limit)
+            .map_err(internal)?;
+        // The same probe search_posts runs, against chat alone: the vector
+        // arm returns neighbours for a misspelled word here too. Worded for
+        // where it looked — the word may well be in a forum post or an EIP.
+        let notice = store
+            .unmatched_terms(&p.query, &chat.others)
+            .ok()
+            .and_then(|unmatched| {
+                absent_notice_for(&unmatched, "the indexed chat", "indexed chat transcript")
+            });
+        if hits.is_empty() {
+            let notice = notice.map(|notice| format!("\n{notice}")).unwrap_or_default();
+            return Ok(format!(
+                "No Discord chat matched {:?}{within}.{notice}\nIndexed channels: {}. \
+                 Chat covers only these channels; search_posts covers the forums, \
+                 EIPs, specs and AllCoreDevs notes.",
+                p.query,
+                chat.channel_list()
+            ));
+        }
+        let mut out = format!("{} chat results for {:?}{within}\n", hits.len(), p.query);
+        if let Some(notice) = &notice {
+            out.push_str(notice);
+            out.push('\n');
+        }
+        out.push_str(&render_hits(&store, &hits));
+        out.push_str(
+            "\nNext: get_post_context(doc_id) for the whole day (long days page by \
+             offset). Chat shows where a debate stands, not what was decided — \
+             confirm with search_posts in an EIP, a spec, or AllCoreDevs notes \
+             before calling anything settled.",
         );
         if self.embedder.is_none() {
             out.push_str(
@@ -428,7 +713,7 @@ impl CorpusServer {
 
     #[tool(
         name = "get_topic",
-        description = "Fetch an entire discussion thread from the local corpus's forum sources (ethresear.ch, Ethereum Magicians): the original post in full, plus a one-line index of every reply (doc_id, author, date, opening words). Use this when a search_posts hit is a reply and you need the original post it responds to, or when you need the arc of the whole discussion — on these forums the objections, corrections, and author follow-ups in the replies routinely change the conclusions of the opening post. Pass the doc_id of ANY post in the thread (from search_posts results), or a numeric topic_id from a forum URL together with its source id (topic numbers collide across forums). Long threads are paged 50 replies at a time; pass reply_offset to continue. To read the full text of an interesting reply from the index, call get_post_context with that reply's doc_id. Forum threads only: EIPs, specs, and blog articles are standalone documents — get_post_context returns those in full."
+        description = "Fetch an entire discussion thread from the local corpus's forum sources (ethresear.ch, Ethereum Magicians): the original post in full, plus a one-line index of every reply (doc_id, author, date, opening words). Use this when a search_posts hit is a reply and you need the original post it responds to, or when you need the arc of the whole discussion — on these forums the objections, corrections, and author follow-ups in the replies routinely change the conclusions of the opening post. Pass the doc_id of ANY post in the thread (from search_posts results), or a numeric topic_id from a forum URL together with its source id (topic numbers collide across forums). Long threads are paged 50 replies at a time; pass reply_offset to continue. To read the full text of an interesting reply from the index, call get_post_context with that reply's doc_id. Forum threads only: EIPs, specs, blog articles, and Discord chat transcripts are standalone documents — get_post_context returns those in full."
     )]
     async fn get_topic(
         &self,
@@ -477,8 +762,8 @@ impl CorpusServer {
                 // interesting hit).
                 (None, None) => {
                     return Ok(format!(
-                        "{doc_id:?} is a standalone document ({}) — an article or \
-                         specification, not a forum thread, so there are no replies \
+                        "{doc_id:?} is a standalone document ({}) — an article, \
+                         specification, or chat transcript, not a forum thread, so there are no replies \
                          to fetch. Full text: get_post_context(\"{doc_id}\"). Related \
                          forum discussion: find_similar(\"{doc_id}\").",
                         doc.title,
@@ -588,7 +873,7 @@ impl CorpusServer {
 
     #[tool(
         name = "get_post_context",
-        description = "Fetch one document from the local corpus. Forum posts (ethresear.ch, Ethereum Magicians) come with their immediate conversation — a few thread posts before and after; standalone documents (EIP/ERC specifications, consensus and execution-layer specs, Engine API specs, AllCoreDevs meeting notes, blog articles) come back on their own. Short documents arrive whole; longer ones page, and long EIPs and consensus specs usually do: a response ending in a truncation notice names the exact offset to pass on the next call, and sections near the end (Security Considerations, appendix tables, later constant tables) are ONLY reachable by following it — do not conclude a document lacks a section from one page. Use this whenever a search_posts or find_similar snippet looks relevant: replies usually only make sense next to what they answer, and the snippet alone is not enough to quote or cite responsibly. Takes a doc_id as returned by search_posts, get_topic, or find_similar. Every post in the output carries author, published date, source tier, and a citable URL — cite that URL when you use the content. For the whole thread rather than a local window, use get_topic instead."
+        description = "Fetch one document from the local corpus. Forum posts (ethresear.ch, Ethereum Magicians) come with their immediate conversation — a few thread posts before and after; standalone documents (EIP/ERC specifications, consensus and execution-layer specs, Engine API specs, AllCoreDevs meeting notes, blog articles, Discord chat transcripts) come back on their own. A chat transcript is one day of one channel or thread; its other days are separate documents whose doc_ids differ only in the date. Short documents arrive whole; longer ones page, and long EIPs and consensus specs usually do: a response ending in a truncation notice names the exact offset to pass on the next call, and sections near the end (Security Considerations, appendix tables, later constant tables) are ONLY reachable by following it — do not conclude a document lacks a section from one page. Use this whenever a search_posts or find_similar snippet looks relevant: replies usually only make sense next to what they answer, and the snippet alone is not enough to quote or cite responsibly. Takes a doc_id as returned by search_posts, get_topic, or find_similar. Every post in the output carries author, published date, source tier, and a citable URL — cite that URL when you use the content. For the whole thread rather than a local window, use get_topic instead."
     )]
     async fn get_post_context(
         &self,
@@ -758,7 +1043,14 @@ impl CorpusServer {
             .get(&p.doc_id)
             .map_err(internal)?
             .ok_or_else(|| unknown_doc(&p.doc_id))?;
-        let Some(hits) = store.similar_docs(&p.doc_id, limit).map_err(internal)? else {
+        // Chat is reachable through search_chat alone. From a day of chat
+        // this therefore returns what the rest of the corpus holds on the
+        // same subject, which is the useful direction anyway.
+        let chat_sources = chat_source_ids(&store.source_stats().map_err(internal)?);
+        let Some(hits) = store
+            .similar_docs(&p.doc_id, limit, &chat_sources)
+            .map_err(internal)?
+        else {
             // An expected state, not an error — the model recovers better
             // from instructions than from a protocol failure.
             return Ok(if store.embedding_count().map_err(internal)? == 0 {
@@ -2024,6 +2316,272 @@ mod tests {
             .unwrap();
         assert!(out.contains("standalone document"), "{out}");
         assert!(out.contains("get_post_context"), "{out}");
+    }
+
+    /// A day of Discord chat, as the discord_archive adapter shapes it: no
+    /// author, no topic_id, the channel and date in the title.
+    fn chat_doc(channel: &str, date: &str, content: &str) -> Document {
+        let mut meta = Map::new();
+        meta.insert("channel".into(), json!(channel));
+        Document {
+            id: format!("ethrnd/{channel}/{date}"),
+            source: "ethrnd".into(),
+            url: format!(
+                "https://github.com/ethereum/eth-rnd-archive/blob/master/{channel}/{date}.json"
+            ),
+            title: format!("#{channel} — {date}"),
+            author: None,
+            published: format!("{date}T00:00:05Z"),
+            content: content.into(),
+            meta,
+        }
+    }
+
+    fn chat_day() -> Document {
+        chat_doc(
+            "pq-cl",
+            "2026-11-24",
+            "**vladimir_ea** · 00:00\nits time before the attestation deadline",
+        )
+    }
+
+    /// One forum post and three days of chat that all say "zorbling" — the
+    /// chat says it louder — across channels whose names share a prefix.
+    fn chat_server() -> CorpusServer {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .upsert_source("ethresearch", "https://ethresear.ch", "research")
+            .unwrap();
+        store
+            .upsert_source("ethrnd", "https://github.com/ethereum/eth-rnd-archive", "chat")
+            .unwrap();
+        store
+            .upsert(&[
+                post(7, 1, "the original zorbling proposal, at length"),
+                chat_doc("pq-el", "2026-11-24", "**a** · 00:23\nzorbling zorbling zorbling, again"),
+                chat_doc("pq-el-testing", "2026-11-25", "**b** · 09:00\nzorbling on the devnet"),
+                chat_day(),
+            ])
+            .unwrap();
+        CorpusServer::new(store, None).unwrap()
+    }
+
+    fn search_posts(s: &CorpusServer, query: &str, scope: Option<&str>) -> String {
+        s.search_posts_impl(SearchPostsParams {
+            query: query.into(),
+            limit: None,
+            scope: scope.map(str::to_string),
+        })
+        .unwrap()
+    }
+
+    fn search_chat(s: &CorpusServer, query: &str, channel: Option<&str>) -> String {
+        s.search_chat_impl(SearchChatParams {
+            query: query.into(),
+            channel: channel.map(str::to_string),
+            limit: None,
+        })
+        .unwrap()
+    }
+
+    /// The point of the separate tool: chat that matches better than the
+    /// forum post still does not appear, and the response says where it is.
+    #[test]
+    fn search_posts_never_returns_chat() {
+        let out = search_posts(&chat_server(), "zorbling", None);
+        assert!(out.contains("ethresearch/post/7001"), "{out}");
+        assert!(!out.contains("ethrnd/"), "{out}");
+        assert!(out.contains("1 results"), "{out}");
+        assert!(out.contains("call search_chat"), "{out}");
+
+        // A miss says so too: nothing here is not nothing in chat.
+        let out = search_posts(&chat_server(), "attestation deadline", None);
+        assert!(out.starts_with("No results"), "{out}");
+        assert!(out.contains("call search_chat"), "{out}");
+    }
+
+    /// "Not in the corpus" means not in what this search can return. A word
+    /// that occurs only in chat is absent to search_posts — the case the
+    /// notice exists for — and search_chat runs the same probe over chat.
+    #[test]
+    fn the_absent_word_notice_follows_what_each_tool_can_return() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .upsert_source("ethresearch", "https://ethresear.ch", "research")
+            .unwrap();
+        store
+            .upsert_source("ethrnd", "https://github.com/ethereum/eth-rnd-archive", "chat")
+            .unwrap();
+        store
+            .upsert(&[
+                post(7, 1, "the original zorbling proposal, at length"),
+                chat_doc("pq-el", "2026-12-02", "**b** · 07:51\nnope one moemnt maybe my audio"),
+            ])
+            .unwrap();
+        let s = CorpusServer::new(store, None).unwrap();
+
+        // "moemnt" exists, but only in chat.
+        let out = search_posts(&s, "moemnt zorbling", None);
+        assert!(out.contains("Not in the corpus: \"moemnt\""), "{out}");
+        let out = search_chat(&s, "moemnt", None);
+        assert!(!out.contains("Not in"), "{out}");
+        // "zorbling" exists, but only outside chat — and search_chat says
+        // where it looked rather than that the corpus lacks it.
+        let out = search_chat(&s, "zorbling moemnt", None);
+        assert!(out.contains("Not in the indexed chat: \"zorbling\""), "{out}");
+        assert!(out.contains("no indexed chat transcript contains"), "{out}");
+        assert!(!out.contains("the corpus"), "says where it looked, not more: {out}");
+        assert!(!search_posts(&s, "zorbling", None).contains("Not in"));
+    }
+
+    /// `update` writes to the database under a running server. A server
+    /// that decided at startup which sources are chat would serve a newly
+    /// indexed one through search_posts until someone restarted it.
+    #[test]
+    fn chat_indexed_after_startup_is_still_kept_out_of_search_posts() {
+        let s = server();
+        assert!(!s.offers_search_chat());
+        {
+            let mut store = s.store();
+            store
+                .upsert_source("ethrnd", "https://github.com/ethereum/eth-rnd-archive", "chat")
+                .unwrap();
+            store
+                .upsert(&[chat_doc("pq-el", "2026-11-24", "**a** · 00:23\nzorbling zorbling zorbling")])
+                .unwrap();
+        }
+        let out = search_posts(&s, "zorbling", None);
+        assert!(!out.contains("ethrnd/"), "{out}");
+        assert!(out.contains("ethresearch/post/"), "{out}");
+        // The tool list is fixed for the session, so nothing points at a
+        // tool this session was never offered.
+        assert!(!out.contains("search_chat"), "{out}");
+        let out = search_posts(&s, "zorbling", Some("ethrnd/pq-el"));
+        assert!(out.contains("when the server is restarted"), "{out}");
+    }
+
+    /// A corpus without chat says nothing about it, anywhere.
+    #[test]
+    fn a_corpus_without_chat_never_mentions_it() {
+        let s = server();
+        assert!(!search_posts(&s, "zorbling", None).contains("search_chat"));
+        assert!(!search_posts(&s, "nothingmatchesthis", None).contains("search_chat"));
+        assert!(!s.instructions.contains("search_chat"));
+        assert!(!s.tool_router.has_route("search_chat"));
+        assert!(s.tool_router.list_all().iter().all(|tool| tool.name != "search_chat"));
+        // The other tools are still there.
+        assert!(s.tool_router.has_route("search_posts"));
+
+        let with_chat = chat_server();
+        assert!(with_chat.tool_router.has_route("search_chat"));
+        assert!(with_chat.tool_router.list_all().iter().any(|tool| tool.name == "search_chat"));
+    }
+
+    /// A scope into chat comes from a model that learned the id shape from
+    /// a search_chat result. "No results" would read as "no such chat".
+    #[test]
+    fn a_chat_scope_on_search_posts_points_at_search_chat() {
+        let s = chat_server();
+        let out = search_posts(&s, "zorbling", Some("ethrnd/pq-el"));
+        assert!(out.contains("search_chat"), "{out}");
+        assert!(out.contains("channel: \"pq-el\""), "{out}");
+        assert!(!out.contains("results for"), "{out}");
+        // The whole source, or a deeper path: still chat.
+        assert!(search_posts(&s, "zorbling", Some("ethrnd")).contains("search_chat"));
+        assert!(
+            search_posts(&s, "zorbling", Some("ethrnd/pq-el/2026-11-24")).contains("search_chat")
+        );
+        // A source that merely starts the same way is not chat: it gets an
+        // ordinary scoped search, which here finds nothing.
+        let out = search_posts(&s, "zorbling", Some("ethrnd2"));
+        assert!(out.starts_with("No results for"), "{out}");
+        assert!(!out.contains("is Eth R&D Discord chat"), "{out}");
+    }
+
+    #[test]
+    fn search_chat_returns_only_chat_and_scopes_a_channel_exactly() {
+        let s = chat_server();
+        let out = search_chat(&s, "zorbling", None);
+        assert!(out.starts_with("2 chat results"), "{out}");
+        assert!(out.contains("ethrnd/pq-el/2026-11-24"), "{out}");
+        assert!(out.contains("ethrnd/pq-el-testing/2026-11-25"), "{out}");
+        assert!(!out.contains("ethresearch/"), "{out}");
+        assert!(out.contains("chat"), "tier in citation: {out}");
+        assert!(out.contains("not what was decided"), "{out}");
+
+        // "pq-el" must not reach into "pq-el-testing". A leading '#' is fine.
+        for channel in ["pq-el", "#pq-el"] {
+            let out = search_chat(&s, "zorbling", Some(channel));
+            assert!(out.starts_with("1 chat results"), "{out}");
+            assert!(out.contains("in #pq-el"), "{out}");
+            assert!(out.contains("ethrnd/pq-el/2026-11-24"), "{out}");
+            assert!(!out.contains("pq-el-testing/"), "{out}");
+        }
+
+        // A channel that is not indexed answers with the ones that are.
+        let out = search_chat(&s, "zorbling", Some("pq-networking"));
+        assert!(out.contains("No indexed Discord channel"), "{out}");
+        assert!(out.contains("pq-cl, pq-el, pq-el-testing"), "{out}");
+        // A miss names them as well, and where everything else lives.
+        let out = search_chat(&s, "nothingmatchesthis", None);
+        assert!(out.contains("No Discord chat matched"), "{out}");
+        assert!(out.contains("search_posts"), "{out}");
+        // A blank channel is an unset template variable, not "all channels".
+        assert!(
+            s.search_chat_impl(SearchChatParams {
+                query: "zorbling".into(),
+                channel: Some("  ".into()),
+                limit: None,
+            })
+            .is_err()
+        );
+    }
+
+    /// The instructions introduce search_chat, name the channels it covers,
+    /// and carry the same caution its description does.
+    #[test]
+    fn the_instructions_introduce_search_chat_and_its_channels() {
+        let s = chat_server();
+        assert!(s.instructions.contains("search_chat covers"), "{}", s.instructions);
+        assert!(s.instructions.contains("(pq-cl, pq-el, pq-el-testing)"), "{}", s.instructions);
+        assert!(s.instructions.contains("search_posts and find_similar never return chat"));
+        assert!(s.instructions.contains("not what was decided"));
+        assert!(s.instructions.contains("github.com/ethereum/eth-rnd-archive (tier: chat)"));
+    }
+
+    /// A chat day has no thread to fetch and no author to print: both tools
+    /// must treat it as the standalone document it is, tier and URL intact.
+    #[test]
+    fn a_chat_day_is_served_as_a_standalone_document() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .upsert_source("ethrnd", "https://github.com/ethereum/eth-rnd-archive", "chat")
+            .unwrap();
+        store.upsert(&[chat_day()]).unwrap();
+        let s = CorpusServer::new(store, None).unwrap();
+
+        let out = s
+            .get_post_context_impl(GetPostContextParams {
+                doc_id: "ethrnd/pq-cl/2026-11-24".into(),
+                before: None,
+                after: None,
+                offset: None,
+            })
+            .unwrap();
+        assert!(out.contains("Standalone document"), "{out}");
+        assert!(out.contains("attestation deadline"), "{out}");
+        assert!(out.contains("chat"), "tier in citation: {out}");
+        assert!(out.contains("blob/master/pq-cl/2026-11-24.json"), "{out}");
+
+        let out = s
+            .get_topic_impl(GetTopicParams {
+                doc_id: Some("ethrnd/pq-cl/2026-11-24".into()),
+                topic_id: None,
+                source: None,
+                reply_offset: None,
+            })
+            .unwrap();
+        assert!(out.contains("chat transcript"), "{out}");
     }
 
     #[test]

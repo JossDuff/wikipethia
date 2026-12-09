@@ -353,3 +353,34 @@ expect = [
 question = "What two pillars does the Ethereum Foundation's Mandate rest on?"
 # https://ethereum.org/foundation/mandate/
 expect = ["efmandate/mandate"]
+
+# ---- Chat questions ------------------------------------------------------
+# Answered only in the Eth R&D Discord archive, so each sets `scope` and is
+# searched the way `search_chat` searches (CLAUDE.md "Evals"). They are
+# scored in a mean of their own; the questions above remain the ruler every
+# recorded baseline refers to.
+#
+# Expected ids were chosen by reading the archive's day files, not from what
+# a search returned. A debate usually runs on into the next day; the
+# following day is listed as an alternative only where it restates the
+# answer, which in these three it does not.
+
+[[questions]]
+question = "Why was SLH-DSA proposed for Ethereum ahead of leanSPHINCS, and how do the two compare?"
+# #pq-general, 2026-12-04: the proposal, the objection, and the side-by-side
+# of signing and verifying cost.
+scope = "ethrnd"
+expect = ["ethrnd/pq-general/2026-12-04"]
+
+[[questions]]
+question = "When is leanVM expected to be production-ready, and why does that matter for shipping signature aggregation?"
+# #pq-el, 2026-11-24: the July earmark including formal verification of the
+# verifiers, and PROOF frames as forward compatibility with aggregation.
+scope = "ethrnd"
+expect = ["ethrnd/pq-el/2026-11-24"]
+
+[[questions]]
+question = "Should system contract specs be written in Solidity or in the Python spec?"
+# #pq-el › Native System Contracts, 2026-12-06.
+scope = "ethrnd"
+expect = ["ethrnd/pq-el/_threads/Native System Contracts/2026-12-06"]
