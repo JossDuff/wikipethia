@@ -39,6 +39,11 @@ pub struct FeedAdapter {
     /// article: breadcrumbs, byline blocks, "read the original" links.
     /// `drop_selectors` in sources.toml.
     pub drop_selectors: Vec<String>,
+    /// The author of everything in the feed, for one person's blog whose
+    /// feed and pages both go without saying it. The last resort: an item's
+    /// own author and a page's byline both come first. `author` in
+    /// sources.toml.
+    pub author: Option<String>,
 }
 
 struct FeedItem {
@@ -414,11 +419,14 @@ impl crate::Adapter for FeedAdapter {
         // The feed's own word first; the page's byline only when the feed has
         // none. An empty `<author/>` is none: it would otherwise shadow the
         // byline with an empty string.
-        let author = field("author").filter(|name| !name.trim().is_empty()).or_else(|| {
-            self.author_selector
-                .as_deref()
-                .and_then(|selector| byline(&html, selector))
-        });
+        let author = field("author")
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                self.author_selector
+                    .as_deref()
+                    .and_then(|selector| byline(&html, selector))
+            })
+            .or_else(|| self.author.clone());
         // A site that renames a class does not announce it. Without this
         // line its authors would quietly go missing at the next index.
         if author.is_none() && self.author_selector.is_some() {

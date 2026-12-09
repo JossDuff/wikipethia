@@ -237,6 +237,7 @@ fn feed_adapter(data_dir: &Path, source_id: &str, feed_url: &str) -> FeedAdapter
         data_dir: data_dir.to_path_buf(),
         author_selector: None,
         drop_selectors: Vec::new(),
+        author: None,
     }
 }
 

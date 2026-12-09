@@ -141,6 +141,9 @@ pub enum SourceSpec {
         author_selector: Option<String>,
         /// Elements inside the article that are page furniture, not text.
         drop_selectors: Vec<String>,
+        /// A fixed author for the whole feed, when neither it nor its pages
+        /// name one.
+        author: Option<String>,
     },
     Page {
         doc_url: String,
@@ -342,13 +345,13 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
             }
         }
         Kind::Repo => {
-            for (name, set) in [
-                ("published", raw.published.is_some()),
-                ("author", raw.author.is_some()),
+            for (name, owner, set) in [
+                ("published", "page-only", raw.published.is_some()),
+                ("author", "page- and feed-only", raw.author.is_some()),
             ] {
                 if set {
                     bail!(
-                        "sources.toml: `{name}` is a page-only field, but {:?} is kind \"repo\"",
+                        "sources.toml: `{name}` is a {owner} field, but {:?} is kind \"repo\"",
                         raw.id
                     );
                 }
@@ -428,7 +431,7 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
                 ("doc_url", "repo- and page-only", raw.doc_url.is_some()),
                 ("file_types", "repo-only", raw.file_types.is_some()),
                 ("published", "page-only", raw.published.is_some()),
-                ("author", "page-only", raw.author.is_some()),
+                ("author", "page- and feed-only", raw.author.is_some()),
             ] {
                 if set {
                     bail!(
@@ -489,7 +492,13 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
                 ("doc_url", "repo- and page-only", raw.doc_url.is_some()),
                 ("file_types", "repo-only", raw.file_types.is_some()),
                 ("published", "page-only", raw.published.is_some()),
-                ("author", "page-only", raw.author.is_some()),
+                // A forum's posts each have their own author; a feed may
+                // need one stated for it.
+                (
+                    "author",
+                    "page- and feed-only",
+                    raw.author.is_some() && kind != Kind::Feed,
+                ),
             ] {
                 if set {
                     bail!(
@@ -515,9 +524,13 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
                             );
                         }
                     }
+                    if raw.author.as_deref().is_some_and(|a| a.trim().is_empty()) {
+                        bail!("sources.toml: `author` for {:?} is empty — omit it instead", raw.id);
+                    }
                     SourceSpec::Feed {
                         author_selector: raw.author_selector.clone(),
                         drop_selectors,
+                        author: raw.author.clone(),
                     }
                 }
                 Kind::Repo | Kind::Page | Kind::DiscordArchive => unreachable!(),
@@ -587,12 +600,14 @@ pub fn adapter_for(source: &Source) -> Box<dyn Adapter> {
         SourceSpec::Feed {
             author_selector,
             drop_selectors,
+            author,
         } => Box::new(FeedAdapter {
             source_id: source.id.clone(),
             feed_url: source.url.clone(),
             data_dir,
             author_selector: author_selector.clone(),
             drop_selectors: drop_selectors.clone(),
+            author: author.clone(),
         }),
         SourceSpec::Page {
             doc_url,
@@ -836,7 +851,7 @@ mod tests {
             "paths = [\"EIPS\"]",
             "paths = [\"EIPS\"]\n        author = \"someone\"",
         ));
-        assert!(on_repo.contains("page-only"), "{on_repo}");
+        assert!(on_repo.contains("page- and feed-only"), "{on_repo}");
     }
 
     /// A page's request comes from a fresh client that nothing throttles,
@@ -878,19 +893,39 @@ mod tests {
             "url = \"https://vitalik.eth.limo/feed.xml\"\nauthor_selector = \".byline\"\ndrop_selectors = [\".crumb\", \"article > p.meta\"]",
         );
         let manifest = Manifest::parse(&with).unwrap();
-        let SourceSpec::Feed { author_selector, drop_selectors } = &manifest.sources[4].spec else {
+        let SourceSpec::Feed { author_selector, drop_selectors, author } = &manifest.sources[4].spec else {
             panic!("not a feed: {:?}", manifest.sources[4].spec);
         };
         assert_eq!(author_selector.as_deref(), Some(".byline"));
         assert_eq!(drop_selectors, &[".crumb", "article > p.meta"]);
+        assert!(author.is_none());
         let _ = adapter_for(&manifest.sources[4]);
         // Both are optional: the feeds that predate them set neither.
-        let SourceSpec::Feed { author_selector, drop_selectors } =
+        let SourceSpec::Feed { author_selector, drop_selectors, author } =
             &Manifest::parse(GOOD).unwrap().sources[4].spec
         else {
             panic!("not a feed");
         };
-        assert!(author_selector.is_none() && drop_selectors.is_empty());
+        assert!(author_selector.is_none() && drop_selectors.is_empty() && author.is_none());
+
+        // One person's blog may simply say who writes it. A forum may not:
+        // its posts each carry their own author.
+        let fixed = GOOD.replace(
+            "url = \"https://vitalik.eth.limo/feed.xml\"",
+            "url = \"https://vitalik.eth.limo/feed.xml\"\nauthor = \"Vitalik Buterin\"",
+        );
+        let SourceSpec::Feed { author, .. } = &Manifest::parse(&fixed).unwrap().sources[4].spec else {
+            panic!("not a feed");
+        };
+        assert_eq!(author.as_deref(), Some("Vitalik Buterin"));
+        let blank = Manifest::parse(&fixed.replace("\"Vitalik Buterin\"", "\" \"")).unwrap_err();
+        assert!(blank.to_string().contains("is empty"), "{blank}");
+        let on_forum_author = Manifest::parse(&GOOD.replace(
+            "url = \"https://ethresear.ch\"",
+            "url = \"https://ethresear.ch\"\nauthor = \"someone\"",
+        ))
+        .unwrap_err();
+        assert!(on_forum_author.to_string().contains("page- and feed-only"), "{on_forum_author}");
 
         let err = |text: String| Manifest::parse(&text).unwrap_err().to_string();
         let bad = err(with.replace("\".byline\"", "\"[[\""));
@@ -950,6 +985,41 @@ mod tests {
                 assert!(!doc.content.contains(furniture), "{furniture:?} survived for {author}");
             }
         }
+    }
+
+    /// The two older blogs, by the same route: the committed entries against
+    /// real pages. One states its author in a line beside the article; the
+    /// other states it nowhere, so the manifest does.
+    #[test]
+    fn the_committed_blog_entries_give_their_posts_an_author() {
+        let manifest = Manifest::parse(include_str!("../../sources.toml")).unwrap();
+        let author_of = |id: &str, html: &str| {
+            let source = manifest.sources.iter().find(|s| s.id == id).unwrap();
+            let wrapper = serde_json::json!({
+                "title": "T", "url": "https://example.org/a/b.html",
+                "published": "2021-12-02T00:00:00Z", "author": null, "html": html,
+            });
+            adapter_for(source).parse(&wrapper).unwrap().remove(0).author
+        };
+        assert_eq!(
+            author_of("efblog", include_str!("../../wikipethia-fetch/tests/fixtures/post_efblog.html"))
+                .as_deref(),
+            Some("Guillaume Ballet and Dankrad Feist")
+        );
+        // 75 posts carry a subtitle heading before the byline line.
+        assert_eq!(
+            author_of(
+                "efblog",
+                include_str!("../../wikipethia-fetch/tests/fixtures/post_efblog_subtitle.html")
+            )
+            .as_deref(),
+            Some("Péter Szilágyi")
+        );
+        assert_eq!(
+            author_of("vitalik", include_str!("../../wikipethia-fetch/tests/fixtures/post_vitalik.html"))
+                .as_deref(),
+            Some("Vitalik Buterin")
+        );
     }
 
     const ARCHIVE: &str = r#"
