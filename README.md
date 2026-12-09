@@ -36,6 +36,7 @@ Suggest more sources!
 | [EF blog](https://blog.ethereum.org) | Ethereum Foundation announcements and research |
 | [EF Mandate](https://ethereum.org/foundation/mandate/) | The Ethereum Foundation's statement of its role, principles, and commitments |
 | [Eth R&D Discord archive](https://github.com/ethereum/eth-rnd-archive) | Core-dev and post-quantum channels of the Eth R&D Discord, day by day |
+| [Ethlabs](https://ethlabs.org/writings/) | Essays and weekly updates |
 
 ## Quickstart: local
 
@@ -172,3 +173,4 @@ Every document, chunk, and search result also carries its `source`, so the corpu
 | [EF blog](https://blog.ethereum.org) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [EF Mandate](https://ethereum.org/foundation/mandate/) | ["Free for anyone to read, reinterpret, and remix, forever"](https://blog.ethereum.org/en/2026/03/13/ef-mandate) |
 | [Eth R&D Discord archive](https://github.com/ethereum/eth-rnd-archive) | — |
+| [Ethlabs](https://ethlabs.org/writings/) | — |

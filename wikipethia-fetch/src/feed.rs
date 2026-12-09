@@ -14,7 +14,7 @@ use wikipethia_core::{CoreError, Document};
 use serde_json::{Map, Value, json};
 
 use crate::error::FetchError;
-use crate::html::html_to_text;
+use crate::html::{byline, html_to_text, html_to_text_without};
 use crate::sync::{
     Fetcher, SyncIntent, SyncState, SyncStats, progress_note, write_atomic, write_atomic_bytes,
 };
@@ -32,6 +32,18 @@ pub struct FeedAdapter {
     pub feed_url: String,
     /// data/<source_id>.
     pub data_dir: PathBuf,
+    /// A CSS selector for the article page's byline, for a feed whose items
+    /// name no author. `author_selector` in sources.toml.
+    pub author_selector: Option<String>,
+    /// CSS selectors for elements inside the article that are not the
+    /// article: breadcrumbs, byline blocks, "read the original" links.
+    /// `drop_selectors` in sources.toml.
+    pub drop_selectors: Vec<String>,
+    /// The author of everything in the feed, for one person's blog whose
+    /// feed and pages both go without saying it. The last resort: an item's
+    /// own author and a page's byline both come first. `author` in
+    /// sources.toml.
+    pub author: Option<String>,
 }
 
 struct FeedItem {
@@ -380,19 +392,54 @@ impl crate::Adapter for FeedAdapter {
                 "feed post wrapper missing title/url/html".into(),
             ));
         };
-        let content = html_to_text(&html);
+        // Both settings are applied here, to the HTML already on disk, so
+        // changing them in the manifest needs an index, never a refetch.
+        let content = html_to_text_without(&html, &self.drop_selectors);
+        // A selector that matches the article itself, or a wrapper around
+        // its whole body, empties every document of the source. Skipping
+        // those as "no article text" would let the index's deletion pass
+        // read them as removed and unindex the lot, embeddings included —
+        // for a typo in the manifest. An error stops that pass instead.
+        if content.trim().is_empty()
+            && !self.drop_selectors.is_empty()
+            && !html_to_text(&html).trim().is_empty()
+        {
+            return Err(CoreError::Parse(format!(
+                "drop_selectors for {:?} remove the whole article at {url} — one of them \
+                 matches the article itself or a wrapper around it; fix sources.toml",
+                self.source_id
+            )));
+        }
         if content.trim().is_empty() {
             // A page with no extractable article (video-only posts on the
             // early EF blog) has nothing to index — skip, don't fail.
             eprintln!("warn: no article text in {url} — skipping");
             return Ok(Vec::new());
         }
+        // The feed's own word first; the page's byline only when the feed has
+        // none. An empty `<author/>` is none: it would otherwise shadow the
+        // byline with an empty string.
+        let author = field("author")
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                self.author_selector
+                    .as_deref()
+                    .and_then(|selector| byline(&html, selector))
+            })
+            .or_else(|| self.author.clone());
+        // A site that renames a class does not announce it. Without this
+        // line its authors would quietly go missing at the next index.
+        if author.is_none() && self.author_selector.is_some() {
+            eprintln!(
+                "warn: {url}: author_selector matched no byline — has the page's markup changed?"
+            );
+        }
         Ok(vec![Document {
             id: doc_id(&self.source_id, &url),
             source: self.source_id.clone(),
             url,
             title,
-            author: field("author"),
+            author,
             published: field("published").unwrap_or_default(),
             content,
             meta: Map::new(),

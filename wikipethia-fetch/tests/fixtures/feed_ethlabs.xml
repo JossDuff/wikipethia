@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<?xml-stylesheet type="text/xsl" href="feed.xsl"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+<channel>
+  <title>Ethlabs Writings</title>
+  <link>https://ethlabs.org/writings/</link>
+  <description>Writings and weekly updates from Ethlabs, a non-profit R&amp;D lab for Ethereum and ETH.</description>
+  <language>en</language>
+  <atom:link href="https://ethlabs.org/writings/feed.xml" rel="self" type="application/rss+xml"/>
+<item>
+    <title>A recap of this week (century?) in cryptography. Ethlabs Week 24.</title>
+    <link>https://ethlabs.org/updates/week-24.html</link>
+    <guid>https://ethlabs.org/updates/week-24.html</guid>
+    <pubDate>Sun, 06 Dec 2026 20:39:10 GMT</pubDate>
+    <description>AI-driven cryptanalysis headlines, Ethereum entering war mode for pqai27, three new PQAI devnets, the BN254 warning, and L2s and other ecosystems following Ethereum’s lead</description>
+  </item>
+<item>
+    <title>Ethereum Accounts Can Be PQAI Today</title>
+    <link>https://ethlabs.org/writings/pqai-accounts-today.html</link>
+    <guid>https://ethlabs.org/writings/pqai-accounts-today.html</guid>
+    <pubDate>Sun, 06 Dec 2026 17:26:15 GMT</pubDate>
+    <description>Why Ethereum's execution layer can already host post-quantum, post-AI accounts today, and how the transition gets simpler from here</description>
+  </item>
+</channel>
+</rss>

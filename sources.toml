@@ -40,7 +40,19 @@
 # A page is fetched ONCE. After that a sync makes no request for it; edit
 # `url`, or run `wikipethia sync --force --source <id>`, to fetch it again.
 # A page must also be the only page or crawled source on its host.
-#   author:    optional byline.
+#   author:    optional byline (also a feed setting — see below).
+#
+# feed kinds only, all optional:
+#   author:          a fixed author for everything in the feed — the last
+#                    resort, after an item's own author and a page's byline.
+#   author_selector: a CSS selector for the byline on an article page, used
+#                    when the feed's items name no author. A match inside
+#                    <article> wins; a line framed as "Posted by <who> on
+#                    <date>" yields <who>.
+#   drop_selectors:  CSS selectors for elements inside the article that are
+#                    page furniture rather than text — a breadcrumb, a
+#                    byline block, heading anchors. Both are applied when
+#                    indexing, to the pages already on disk.
 #
 # discord_archive kinds only:
 #   branch: the branch to read, and the one every citation links to.
@@ -162,15 +174,25 @@ doc_url = "https://github.com/ethereum/pm/blob/master/{path}"
 tier = "process"
 
 [[sources]]
+# One person's blog: neither the feed nor the pages say who writes it.
 id = "vitalik"
 kind = "feed"
 url = "https://vitalik.eth.limo/feed.xml"
+author = "Vitalik Buterin"
 tier = "blog"
 
 [[sources]]
+# The byline is the line under the title, "Posted by <who> on <date>": an
+# <h2> directly inside <main>, set as text rather than as a heading. Not
+# "h1 + h2" (the site injects a <style> element between them) and not the
+# first <h2> (75 of 650 posts put a subtitle heading before it). It is
+# read rather than the page's structured metadata, which names plain
+# "Ethereum Foundation" for 234 of 650 posts where the page itself says
+# "Devcon Team", "Ecosystem Support Program Team", and so on.
 id = "efblog"
 kind = "feed"
 url = "https://blog.ethereum.org/en/feed.xml"
+author_selector = "main > h2.chakra-text"
 tier = "blog"
 
 [[sources]]
@@ -239,3 +261,11 @@ paths = [
   "execution-dev",
 ]
 tier = "chat"
+
+[[sources]]
+id = "ethlabs"
+kind = "feed"
+url = "https://ethlabs.org/writings/feed.xml"
+author_selector = ".xname, .byline a"
+drop_selectors = [".crumb", ".xhead", ".xmeta", ".xfoot", ".backlink", ".byline", ".anchor"]
+tier = "blog"

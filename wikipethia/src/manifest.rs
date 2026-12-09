@@ -41,6 +41,11 @@ struct RawSource {
     /// The document's own publication date, `YYYY-MM-DD`.
     published: Option<String>,
     author: Option<String>,
+    // feed:
+    /// A CSS selector for the byline on an article page.
+    author_selector: Option<String>,
+    /// CSS selectors for elements to leave out of an article's text.
+    drop_selectors: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,7 +136,15 @@ pub enum SourceSpec {
         /// Extensions without dots, never empty (defaulted to `["md"]`).
         file_types: Vec<String>,
     },
-    Feed,
+    Feed {
+        /// Where an article page states its author, for a feed that does not.
+        author_selector: Option<String>,
+        /// Elements inside the article that are page furniture, not text.
+        drop_selectors: Vec<String>,
+        /// A fixed author for the whole feed, when neither it nor its pages
+        /// name one.
+        author: Option<String>,
+    },
     Page {
         doc_url: String,
         /// `YYYY-MM-DD`, validated.
@@ -260,6 +273,22 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
     if raw.tier.trim().is_empty() {
         bail!("sources.toml: tier for {:?} is empty", raw.id);
     }
+    // Checked once here rather than in every other kind's arm: these two
+    // describe an article page, and only a feed fetches one.
+    if raw.kind != Kind::Feed {
+        for (name, set) in [
+            ("author_selector", raw.author_selector.is_some()),
+            ("drop_selectors", raw.drop_selectors.is_some()),
+        ] {
+            if set {
+                bail!(
+                    "sources.toml: `{name}` is a feed-only field, but {:?} is kind {:?}",
+                    raw.id,
+                    raw.kind.name()
+                );
+            }
+        }
+    }
 
     let spec = match raw.kind {
         Kind::Page => {
@@ -316,13 +345,13 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
             }
         }
         Kind::Repo => {
-            for (name, set) in [
-                ("published", raw.published.is_some()),
-                ("author", raw.author.is_some()),
+            for (name, owner, set) in [
+                ("published", "page-only", raw.published.is_some()),
+                ("author", "page- and feed-only", raw.author.is_some()),
             ] {
                 if set {
                     bail!(
-                        "sources.toml: `{name}` is a page-only field, but {:?} is kind \"repo\"",
+                        "sources.toml: `{name}` is a {owner} field, but {:?} is kind \"repo\"",
                         raw.id
                     );
                 }
@@ -402,7 +431,7 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
                 ("doc_url", "repo- and page-only", raw.doc_url.is_some()),
                 ("file_types", "repo-only", raw.file_types.is_some()),
                 ("published", "page-only", raw.published.is_some()),
-                ("author", "page-only", raw.author.is_some()),
+                ("author", "page- and feed-only", raw.author.is_some()),
             ] {
                 if set {
                     bail!(
@@ -463,7 +492,13 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
                 ("doc_url", "repo- and page-only", raw.doc_url.is_some()),
                 ("file_types", "repo-only", raw.file_types.is_some()),
                 ("published", "page-only", raw.published.is_some()),
-                ("author", "page-only", raw.author.is_some()),
+                // A forum's posts each have their own author; a feed may
+                // need one stated for it.
+                (
+                    "author",
+                    "page- and feed-only",
+                    raw.author.is_some() && kind != Kind::Feed,
+                ),
             ] {
                 if set {
                     bail!(
@@ -475,7 +510,29 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
             }
             match kind {
                 Kind::Discourse => SourceSpec::Discourse,
-                Kind::Feed => SourceSpec::Feed,
+                Kind::Feed => {
+                    let drop_selectors = raw.drop_selectors.clone().unwrap_or_default();
+                    // A selector that does not parse matches nothing, and
+                    // would do so silently: the byline would stay empty and
+                    // the furniture would stay in the text.
+                    for selector in raw.author_selector.iter().chain(&drop_selectors) {
+                        if !wikipethia_fetch::html::valid_selector(selector) {
+                            bail!(
+                                "sources.toml: {selector:?} for {:?} is not a CSS selector \
+                                 (e.g. \".byline\" or \"article > p.meta\")",
+                                raw.id
+                            );
+                        }
+                    }
+                    if raw.author.as_deref().is_some_and(|a| a.trim().is_empty()) {
+                        bail!("sources.toml: `author` for {:?} is empty — omit it instead", raw.id);
+                    }
+                    SourceSpec::Feed {
+                        author_selector: raw.author_selector.clone(),
+                        drop_selectors,
+                        author: raw.author.clone(),
+                    }
+                }
                 Kind::Repo | Kind::Page | Kind::DiscordArchive => unreachable!(),
             }
         }
@@ -540,10 +597,17 @@ pub fn adapter_for(source: &Source) -> Box<dyn Adapter> {
             data_dir,
             dates: Default::default(),
         }),
-        SourceSpec::Feed => Box::new(FeedAdapter {
+        SourceSpec::Feed {
+            author_selector,
+            drop_selectors,
+            author,
+        } => Box::new(FeedAdapter {
             source_id: source.id.clone(),
             feed_url: source.url.clone(),
             data_dir,
+            author_selector: author_selector.clone(),
+            drop_selectors: drop_selectors.clone(),
+            author: author.clone(),
         }),
         SourceSpec::Page {
             doc_url,
@@ -627,7 +691,7 @@ mod tests {
         // Two repo sources on github.com are legal.
         assert!(matches!(manifest.sources[2].spec, SourceSpec::Repo { .. }));
         assert!(matches!(manifest.sources[3].spec, SourceSpec::Repo { .. }));
-        assert!(matches!(manifest.sources[4].spec, SourceSpec::Feed));
+        assert!(matches!(manifest.sources[4].spec, SourceSpec::Feed { .. }));
     }
 
     #[test]
@@ -787,7 +851,7 @@ mod tests {
             "paths = [\"EIPS\"]",
             "paths = [\"EIPS\"]\n        author = \"someone\"",
         ));
-        assert!(on_repo.contains("page-only"), "{on_repo}");
+        assert!(on_repo.contains("page- and feed-only"), "{on_repo}");
     }
 
     /// A page's request comes from a fresh client that nothing throttles,
@@ -817,6 +881,145 @@ mod tests {
 
         // A page beside sources on other hosts, repos included, is fine.
         assert_eq!(Manifest::parse(&format!("{GOOD}{PAGE}")).unwrap().sources.len(), 6);
+    }
+
+    /// A feed may say where its pages keep the byline and which elements
+    /// are furniture. Only a feed fetches an article page, and a selector
+    /// that does not parse would match nothing without a word.
+    #[test]
+    fn a_feed_may_name_its_byline_and_its_page_furniture() {
+        let with = GOOD.replace(
+            "url = \"https://vitalik.eth.limo/feed.xml\"",
+            "url = \"https://vitalik.eth.limo/feed.xml\"\nauthor_selector = \".byline\"\ndrop_selectors = [\".crumb\", \"article > p.meta\"]",
+        );
+        let manifest = Manifest::parse(&with).unwrap();
+        let SourceSpec::Feed { author_selector, drop_selectors, author } = &manifest.sources[4].spec else {
+            panic!("not a feed: {:?}", manifest.sources[4].spec);
+        };
+        assert_eq!(author_selector.as_deref(), Some(".byline"));
+        assert_eq!(drop_selectors, &[".crumb", "article > p.meta"]);
+        assert!(author.is_none());
+        let _ = adapter_for(&manifest.sources[4]);
+        // Both are optional: the feeds that predate them set neither.
+        let SourceSpec::Feed { author_selector, drop_selectors, author } =
+            &Manifest::parse(GOOD).unwrap().sources[4].spec
+        else {
+            panic!("not a feed");
+        };
+        assert!(author_selector.is_none() && drop_selectors.is_empty() && author.is_none());
+
+        // One person's blog may simply say who writes it. A forum may not:
+        // its posts each carry their own author.
+        let fixed = GOOD.replace(
+            "url = \"https://vitalik.eth.limo/feed.xml\"",
+            "url = \"https://vitalik.eth.limo/feed.xml\"\nauthor = \"Vitalik Buterin\"",
+        );
+        let SourceSpec::Feed { author, .. } = &Manifest::parse(&fixed).unwrap().sources[4].spec else {
+            panic!("not a feed");
+        };
+        assert_eq!(author.as_deref(), Some("Vitalik Buterin"));
+        let blank = Manifest::parse(&fixed.replace("\"Vitalik Buterin\"", "\" \"")).unwrap_err();
+        assert!(blank.to_string().contains("is empty"), "{blank}");
+        let on_forum_author = Manifest::parse(&GOOD.replace(
+            "url = \"https://ethresear.ch\"",
+            "url = \"https://ethresear.ch\"\nauthor = \"someone\"",
+        ))
+        .unwrap_err();
+        assert!(on_forum_author.to_string().contains("page- and feed-only"), "{on_forum_author}");
+
+        let err = |text: String| Manifest::parse(&text).unwrap_err().to_string();
+        let bad = err(with.replace("\".byline\"", "\"[[\""));
+        assert!(bad.contains("is not a CSS selector"), "{bad}");
+        let blank = err(with.replace("\".crumb\"", "\" \""));
+        assert!(blank.contains("is not a CSS selector"), "{blank}");
+        // On a kind that fetches no article page they mean nothing.
+        let on_forum = err(GOOD.replace(
+            "url = \"https://ethresear.ch\"",
+            "url = \"https://ethresear.ch\"\nauthor_selector = \".byline\"",
+        ));
+        assert!(on_forum.contains("feed-only"), "{on_forum}");
+        let on_repo = err(GOOD.replace(
+            "url = \"https://github.com/ethereum/EIPs\"",
+            "url = \"https://github.com/ethereum/EIPs\"\ndrop_selectors = [\".x\"]",
+        ));
+        assert!(on_repo.contains("feed-only"), "{on_repo}");
+    }
+
+    /// The manifest that ships, read by the code that ships. A setting this
+    /// binary does not know fails here rather than at the next `update`.
+    #[test]
+    fn the_committed_manifest_parses() {
+        let manifest = Manifest::parse(include_str!("../../sources.toml")).unwrap();
+        for source in &manifest.sources {
+            let _ = adapter_for(source);
+        }
+    }
+
+    /// The selectors in the committed entry, against the three page layouts
+    /// that site uses — not copies of them in a test, which would go on
+    /// passing after the manifest changed.
+    #[test]
+    fn the_committed_feed_selectors_find_every_byline() {
+        let manifest = Manifest::parse(include_str!("../../sources.toml")).unwrap();
+        let source = manifest.sources.iter().find(|s| s.id == "ethlabs").unwrap();
+        let adapter = adapter_for(source);
+        let parse = |html: &str| {
+            let wrapper = serde_json::json!({
+                "title": "T", "url": "https://ethlabs.org/writings/x.html",
+                "published": "2026-09-17T00:00:00Z", "author": null, "html": html,
+            });
+            adapter.parse(&wrapper).unwrap().remove(0)
+        };
+        for (html, author) in [
+            (include_str!("../../wikipethia-fetch/tests/fixtures/post_ethlabs.html"), "Binji"),
+            (
+                include_str!("../../wikipethia-fetch/tests/fixtures/post_ethlabs_coauthored.html"),
+                "Barnabé Monnot, Binji",
+            ),
+            (include_str!("../../wikipethia-fetch/tests/fixtures/post_ethlabs_byline.html"), "Ethlabs"),
+        ] {
+            let doc = parse(html);
+            assert_eq!(doc.author.as_deref(), Some(author));
+            assert!(doc.content.starts_with("# "), "starts at the title: {:?}", doc.content);
+            for furniture in ["All writings", "Read the original", "published as"] {
+                assert!(!doc.content.contains(furniture), "{furniture:?} survived for {author}");
+            }
+        }
+    }
+
+    /// The two older blogs, by the same route: the committed entries against
+    /// real pages. One states its author in a line beside the article; the
+    /// other states it nowhere, so the manifest does.
+    #[test]
+    fn the_committed_blog_entries_give_their_posts_an_author() {
+        let manifest = Manifest::parse(include_str!("../../sources.toml")).unwrap();
+        let author_of = |id: &str, html: &str| {
+            let source = manifest.sources.iter().find(|s| s.id == id).unwrap();
+            let wrapper = serde_json::json!({
+                "title": "T", "url": "https://example.org/a/b.html",
+                "published": "2021-12-02T00:00:00Z", "author": null, "html": html,
+            });
+            adapter_for(source).parse(&wrapper).unwrap().remove(0).author
+        };
+        assert_eq!(
+            author_of("efblog", include_str!("../../wikipethia-fetch/tests/fixtures/post_efblog.html"))
+                .as_deref(),
+            Some("Guillaume Ballet and Dankrad Feist")
+        );
+        // 75 posts carry a subtitle heading before the byline line.
+        assert_eq!(
+            author_of(
+                "efblog",
+                include_str!("../../wikipethia-fetch/tests/fixtures/post_efblog_subtitle.html")
+            )
+            .as_deref(),
+            Some("Péter Szilágyi")
+        );
+        assert_eq!(
+            author_of("vitalik", include_str!("../../wikipethia-fetch/tests/fixtures/post_vitalik.html"))
+                .as_deref(),
+            Some("Vitalik Buterin")
+        );
     }
 
     const ARCHIVE: &str = r#"
