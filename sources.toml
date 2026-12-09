@@ -42,6 +42,14 @@
 # A page must also be the only page or crawled source on its host.
 #   author:    optional byline.
 #
+# feed kinds only, both optional:
+#   author_selector: a CSS selector for the byline on an article page, used
+#                    when the feed's items name no author.
+#   drop_selectors:  CSS selectors for elements inside the article that are
+#                    page furniture rather than text — a breadcrumb, a
+#                    byline block, heading anchors. Both are applied when
+#                    indexing, to the pages already on disk.
+#
 # discord_archive kinds only:
 #   branch: the branch to read, and the one every citation links to.
 #   paths:  channel directories at the archive's root, one name each. A
@@ -239,3 +247,11 @@ paths = [
   "execution-dev",
 ]
 tier = "chat"
+
+[[sources]]
+id = "ethlabs"
+kind = "feed"
+url = "https://ethlabs.org/writings/feed.xml"
+author_selector = ".xname, .byline a"
+drop_selectors = [".crumb", ".xhead", ".xmeta", ".xfoot", ".backlink", ".byline", ".anchor"]
+tier = "blog"

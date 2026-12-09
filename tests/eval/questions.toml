@@ -354,6 +354,14 @@ question = "What two pillars does the Ethereum Foundation's Mandate rest on?"
 # https://ethereum.org/foundation/mandate/
 expect = ["efmandate/mandate"]
 
+[[questions]]
+# Coverage for a feed source whose pages, not its feed, carry the byline.
+# Written from the essay: its sections are "Why not use existing zkVMs?" and
+# "Why build a zkVM at all?" (recursion, crypto agility, formal verification).
+question = "Why is Ethereum building its own zkVM, leanVM, instead of using an existing one?"
+# https://ethlabs.org/writings/demystifying-leanvm-part-1.html
+expect = ["ethlabs/writings/demystifying-leanvm-part-1"]
+
 # ---- Chat questions ------------------------------------------------------
 # Answered only in the Eth R&D Discord archive, so each sets `scope` and is
 # searched the way `search_chat` searches (CLAUDE.md "Evals"). They are

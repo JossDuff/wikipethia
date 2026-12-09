@@ -235,6 +235,8 @@ fn feed_adapter(data_dir: &Path, source_id: &str, feed_url: &str) -> FeedAdapter
         source_id: source_id.into(),
         feed_url: feed_url.into(),
         data_dir: data_dir.to_path_buf(),
+        author_selector: None,
+        drop_selectors: Vec::new(),
     }
 }
 
@@ -775,6 +777,60 @@ fn a_page_parses_into_one_citable_document() {
     let doc = &adapter.parse_file(&with_bom).unwrap()[0];
     assert_eq!(doc.title, "The Ethereum Foundation Mandate");
     assert!(doc.content.starts_with("This mandate was originally published"), "{}", doc.content);
+}
+
+/// A feed whose items name no author, and whose pages keep their furniture
+/// inside `<article>` as ordinary paragraphs: a breadcrumb, a byline block,
+/// a "published as" line, a link back to the original. The manifest says
+/// where the byline is and what to leave out; nothing about the site lives
+/// in the adapter.
+#[test]
+fn a_feed_page_gives_up_its_byline_and_loses_its_furniture() {
+    const FEED: &str = "https://ethlabs.org/writings/feed.xml";
+    let dir = tempfile::tempdir().unwrap();
+    let mut web = FakeWeb::default();
+    web.texts.insert(FEED.into(), fixture_text("feed_ethlabs.xml"));
+    for page in ["updates/week-24.html", "writings/pqai-accounts-today.html"] {
+        web.texts
+            .insert(format!("https://ethlabs.org/{page}"), fixture_text("post_ethlabs.html"));
+    }
+
+    let mut adapter = feed_adapter(dir.path(), "ethlabs", FEED);
+    let (stats, _) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    assert_eq!(stats.fetched, 2);
+    let raw = dir.path().join("posts/updates-week-24.json");
+
+    // As any feed is parsed today: no author, and the furniture is text.
+    let plain = &adapter.parse_file(&raw).unwrap()[0];
+    assert_eq!(plain.author, None);
+    assert!(plain.content.starts_with("← All writings"), "{}", &plain.content[..80]);
+    assert!(plain.content.contains("Read the original on X"));
+
+    // With the two settings, applied to the same file on disk — no refetch.
+    adapter.author_selector = Some(".xname".into());
+    adapter.drop_selectors =
+        [".crumb", ".xhead", ".xmeta", ".xfoot", ".backlink", ".anchor"].map(String::from).to_vec();
+    let doc = &adapter.parse_file(&raw).unwrap()[0];
+    assert_eq!(doc.id, "ethlabs/updates/week-24");
+    assert_eq!(doc.url, "https://ethlabs.org/updates/week-24.html");
+    assert_eq!(doc.title, "A recap of this week (century?) in cryptography. Ethlabs Week 24.");
+    assert_eq!(doc.author.as_deref(), Some("Binji"));
+    assert_eq!(doc.published, "2026-12-06T20:39:10Z");
+    assert!(
+        doc.content.starts_with(
+            "# A recap of this week (century?) in cryptography. Ethlabs Week 24.\n\nHere is (almost) everything"
+        ),
+        "{}",
+        &doc.content[..160]
+    );
+    assert!(doc.content.contains("\n\n## Previously, on planet Earth\n\n"), "heading anchors are furniture too");
+    assert!(doc.content.ends_with("All hands on deck.\n\npqai27."), "{}", &doc.content[doc.content.len() - 80..]);
+    // The byline block renders as "Binji@binji_x". The handle on its own is
+    // not furniture: this article embeds one of the author's own posts.
+    assert!(plain.content.contains("Binji@binji_x"));
+    for furniture in ["All writings", "Read the original", "Binji@binji_x", "published as an"] {
+        assert!(!doc.content.contains(furniture), "{furniture:?} survived");
+    }
 }
 
 // ---- Discord archive ----------------------------------------------------

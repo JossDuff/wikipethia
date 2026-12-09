@@ -14,7 +14,7 @@ use wikipethia_core::{CoreError, Document};
 use serde_json::{Map, Value, json};
 
 use crate::error::FetchError;
-use crate::html::html_to_text;
+use crate::html::{first_text, html_to_text_without};
 use crate::sync::{
     Fetcher, SyncIntent, SyncState, SyncStats, progress_note, write_atomic, write_atomic_bytes,
 };
@@ -32,6 +32,13 @@ pub struct FeedAdapter {
     pub feed_url: String,
     /// data/<source_id>.
     pub data_dir: PathBuf,
+    /// A CSS selector for the article page's byline, for a feed whose items
+    /// name no author. `author_selector` in sources.toml.
+    pub author_selector: Option<String>,
+    /// CSS selectors for elements inside the article that are not the
+    /// article: breadcrumbs, byline blocks, "read the original" links.
+    /// `drop_selectors` in sources.toml.
+    pub drop_selectors: Vec<String>,
 }
 
 struct FeedItem {
@@ -380,7 +387,9 @@ impl crate::Adapter for FeedAdapter {
                 "feed post wrapper missing title/url/html".into(),
             ));
         };
-        let content = html_to_text(&html);
+        // Both settings are applied here, to the HTML already on disk, so
+        // changing them in the manifest needs an index, never a refetch.
+        let content = html_to_text_without(&html, &self.drop_selectors);
         if content.trim().is_empty() {
             // A page with no extractable article (video-only posts on the
             // early EF blog) has nothing to index — skip, don't fail.
@@ -392,7 +401,13 @@ impl crate::Adapter for FeedAdapter {
             source: self.source_id.clone(),
             url,
             title,
-            author: field("author"),
+            // The feed's own word first; the page's byline only when the
+            // feed has none.
+            author: field("author").or_else(|| {
+                self.author_selector
+                    .as_deref()
+                    .and_then(|selector| first_text(&html, selector))
+            }),
             published: field("published").unwrap_or_default(),
             content,
             meta: Map::new(),
