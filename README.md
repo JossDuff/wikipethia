@@ -37,6 +37,7 @@ Suggest more sources!
 | [EF Mandate](https://ethereum.org/foundation/mandate/) | The Ethereum Foundation's statement of its role, principles, and commitments |
 | [Eth R&D Discord archive](https://github.com/ethereum/eth-rnd-archive) | Core-dev and post-quantum channels of the Eth R&D Discord, day by day |
 | [Ethlabs](https://ethlabs.org/writings/) | Essays and weekly updates |
+| [Forkcast](https://forkcast.org) | AllCoreDevs call summaries and EIP inclusion status per network upgrade |
 
 ## Quickstart: local
 
@@ -174,3 +175,4 @@ Every document, chunk, and search result also carries its `source`, so the corpu
 | [EF Mandate](https://ethereum.org/foundation/mandate/) | ["Free for anyone to read, reinterpret, and remix, forever"](https://blog.ethereum.org/en/2026/03/13/ef-mandate) |
 | [Eth R&D Discord archive](https://github.com/ethereum/eth-rnd-archive) | — |
 | [Ethlabs](https://ethlabs.org/writings/) | — |
+| [Forkcast](https://forkcast.org) | [AGPL-3.0](https://github.com/ethereum/forkcast/blob/main/LICENSE) |

@@ -309,7 +309,11 @@ fn main() -> anyhow::Result<()> {
                 // "--topic" means anything for it.
                 let adapter = match entry.kind {
                     Kind::Discourse => manifest::discourse_adapter(entry),
-                    Kind::Repo | Kind::Feed | Kind::Page | Kind::DiscordArchive => bail!(
+                    Kind::Repo
+                    | Kind::Feed
+                    | Kind::Page
+                    | Kind::DiscordArchive
+                    | Kind::Forkcast => bail!(
                         "--topic only applies to discourse sources; {:?} is kind {:?} \
                          (every other kind refreshes wholesale — just run sync)",
                         entry.id,
@@ -550,6 +554,7 @@ fn announce_build_cost(selected: &[&manifest::Source]) {
     let feeds = selected.iter().filter(|s| s.kind == Kind::Feed).count();
     let pages = selected.iter().filter(|s| s.kind == Kind::Page).count();
     let archives = selected.iter().filter(|s| s.kind == Kind::DiscordArchive).count();
+    let trackers = selected.iter().filter(|s| s.kind == Kind::Forkcast).count();
     if forums > 0 {
         println!(
             "  {forums} forum crawl{}: hours, at one request per second per host —",
@@ -570,6 +575,12 @@ fn announce_build_cost(selected: &[&manifest::Source]) {
     }
     if pages > 0 {
         println!("  {pages} page{}: seconds.", report::plural(pages));
+    }
+    if trackers > 0 {
+        println!(
+            "  {trackers} upgrade tracker{}: seconds.",
+            report::plural(trackers)
+        );
     }
     if archives > 0 {
         println!(
@@ -714,6 +725,9 @@ fn sync_sources(
 ///   ordinary run leaves the mirror as partial as it found it. Only `--full`
 ///   or `--force` stop trusting the checkpoint and fetch every file that is
 ///   not on disk, and advancing is that walk's last act.
+/// - Forkcast's mirror is three files and every sync fetches all three; an
+///   error on any of them is an Err. So every Ok sync is a rebuilt mirror,
+///   and it keeps no checkpoint to advance.
 ///
 /// `--limit` caps any walk to an arbitrary slice and clears nothing.
 fn mirror_rebuilt(kind: Kind, opts: &SyncIntent, advanced: bool) -> bool {
@@ -726,6 +740,7 @@ fn mirror_rebuilt(kind: Kind, opts: &SyncIntent, advanced: bool) -> bool {
         Kind::Discourse => opts.full,
         Kind::Page => advanced,
         Kind::DiscordArchive => advanced && (opts.full || opts.force),
+        Kind::Forkcast => true,
     }
 }
 
@@ -1441,9 +1456,14 @@ mod tests {
         let forced = SyncIntent { force: true, ..SyncIntent::default() };
         assert!(mirror_rebuilt(Kind::DiscordArchive, &forced, true));
 
+        // Forkcast: three files, every one fetched by any sync that returns
+        // Ok. It keeps no checkpoint, so nothing ever "advances".
+        assert!(mirror_rebuilt(Kind::Forkcast, &plain, false));
+
         // --limit caps any walk to an arbitrary slice.
         assert!(!mirror_rebuilt(Kind::Discourse, &limited, true));
         assert!(!mirror_rebuilt(Kind::Repo, &limited, true));
+        assert!(!mirror_rebuilt(Kind::Forkcast, &limited, false));
     }
 
     #[test]

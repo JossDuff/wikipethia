@@ -1,0 +1,493 @@
+{
+  "generatedAt": "2026-12-10T18:17:42.790Z",
+  "count": 6,
+  "eips": [
+    {
+      "id": 1,
+      "title": "EIP-1: EIP Purpose and Guidelines",
+      "status": "Living",
+      "description": "",
+      "type": "Meta",
+      "createdDate": "2015-10-27",
+      "forkRelationships": [],
+      "tradeoffs": null
+    },
+    {
+      "id": 4762,
+      "title": "EIP-4762: Statelessness gas cost changes",
+      "status": "Draft",
+      "description": "Changes the gas schedule to reflect the costs of creating a witness by requiring clients update their database layout to match.",
+      "type": "Standards Track",
+      "category": "Core",
+      "createdDate": "2022-02-03",
+      "discussionLink": "https://ethereum-magicians.org/t/eip-4762-statelessness-gas-cost-changes/8714",
+      "reviewer": "bot",
+      "forkRelationships": [],
+      "laymanDescription": "This restructures how gas costs work to prepare for stateless clients - nodes that can validate blocks without storing the entire blockchain state. The changes ensure gas costs accurately reflect the new computational model.",
+      "northStarAlignment": {
+        "scaleL1": {
+          "description": "Essential foundation for stateless clients, which enable massive improvements in node syncing speed and storage requirements. Enables nodes to validate without storing full state."
+        }
+      },
+      "stakeholderImpacts": {
+        "endUsers": {
+          "description": "Indirect benefits through improved network decentralization and faster node syncing, but gas cost changes may affect some transaction patterns."
+        },
+        "appDevs": {
+          "description": "Some operations may have different gas costs, requiring optimization of smart contracts for the new stateless execution model."
+        },
+        "walletDevs": {
+          "description": "Need to update gas estimation for transactions affected by the new cost model, but most operations remain similar."
+        },
+        "toolingInfra": {
+          "description": "Major updates needed for gas estimation, transaction simulation, and stateless proof generation. Block explorers need stateless verification capabilities."
+        },
+        "layer2s": {
+          "description": "May need to adjust for new gas costs in settlement transactions and state access patterns."
+        },
+        "stakersNodes": {
+          "description": "Can run much lighter nodes using stateless validation, dramatically reducing storage and syncing requirements while maintaining security."
+        },
+        "clClients": {
+          "description": "Minimal impact as this primarily affects execution layer gas metering and state access patterns."
+        },
+        "elClients": {
+          "description": "Major implementation work required for new gas metering model, stateless execution environment, and witness data handling."
+        }
+      },
+      "benefits": [
+        "Enables stateless client operation with dramatically faster sync",
+        "Reduces storage requirements for node operators",
+        "Improves network decentralization through lower barriers",
+        "Foundation for Verkle tree state transition"
+      ],
+      "tradeoffs": null
+    },
+    {
+      "id": 7702,
+      "title": "EIP-7702: Set Code for EOAs",
+      "status": "Final",
+      "description": "Add a new tx type that permanently sets the code for an EOA",
+      "type": "Standards Track",
+      "category": "Core",
+      "createdDate": "2024-05-07",
+      "discussionLink": "https://ethereum-magicians.org/t/eip-set-eoa-account-code-for-one-transaction/19923",
+      "reviewer": "bot",
+      "layer": "EL",
+      "forkRelationships": [
+        {
+          "forkName": "Pectra",
+          "statusHistory": [
+            {
+              "status": "Included",
+              "call": null,
+              "date": null
+            }
+          ]
+        }
+      ],
+      "laymanDescription": "Enables an address to delegate its control to an existing smart contract, creating an account abstracted wallet with new programmable features.",
+      "northStarAlignment": {
+        "improveUX": {
+          "description": "Brings account abstraction benefits to EOAs, creating new smart wallets with features allowing for better security, batching, recovery, and gassless transactions."
+        }
+      },
+      "stakeholderImpacts": {
+        "endUsers": {
+          "description": "Better wallet UX with new features without migrating to a new address."
+        },
+        "appDevs": {
+          "description": "Dapps can levarage new smart wallet features and enables users to do more complex operations easily."
+        },
+        "walletDevs": {
+          "description": "Wallets need to implement a secure workflow that allows users to activate a chosen smart account."
+        },
+        "toolingInfra": {
+          "description": "Recognize new wallet operations and standard wallet contracts"
+        },
+        "layer2s": {
+          "description": "L2s can implement same feature to allow for better cross chain interop"
+        },
+        "stakersNodes": {
+          "description": "Validators are not affected."
+        },
+        "clClients": {
+          "description": "Consensus not changed."
+        },
+        "elClients": {
+          "description": "Support new transaction type and code authorization for EOAs to contract wallets."
+        }
+      },
+      "benefits": [
+        "Brings account abstraction features to EOAs",
+        "Better UX for users with features like gasless and batched transactions",
+        "Provides alternative recovery options for wallets"
+      ],
+      "tradeoffs": null,
+      "requires": [
+        2,
+        161,
+        1052,
+        2718,
+        2929,
+        2930,
+        3541,
+        3607,
+        4844
+      ]
+    },
+    {
+      "id": 7805,
+      "title": "EIP-7805: Fork-choice enforced Inclusion Lists (FOCIL)",
+      "status": "Draft",
+      "description": "Allow a committee of validators to force-include a set of transactions in every execution payload",
+      "type": "Standards Track",
+      "category": "Core",
+      "createdDate": "2024-11-01",
+      "discussionLink": "https://ethereum-magicians.org/t/eip-7805-committee-based-fork-choice-enforced-inclusion-lists-focil/21578",
+      "reviewer": "bot",
+      "layer": "CL",
+      "forkRelationships": [
+        {
+          "forkName": "Glamsterdam",
+          "statusHistory": [
+            {
+              "status": "Considered",
+              "call": null,
+              "date": null
+            },
+            {
+              "status": "Declined",
+              "call": "acdc/171",
+              "date": "2025-12-11"
+            }
+          ],
+          "isHeadliner": false,
+          "wasHeadlinerCandidate": true,
+          "presentationHistory": [
+            {
+              "type": "headliner_proposal",
+              "link": "https://ethereum-magicians.org/t/eip-7805-fork-choice-inclusion-lists-focil-as-a-candidate-for-glamsterdam/24342",
+              "date": "2025-05-26"
+            },
+            {
+              "date": "2025-05-29",
+              "type": "headliner_presentation",
+              "call": "acdc/158"
+            }
+          ],
+          "champions": [
+            {
+              "name": "Jihoon Song",
+              "discord": "jih2nn"
+            },
+            {
+              "name": "soispoke",
+              "discord": "soispoke"
+            }
+          ]
+        },
+        {
+          "forkName": "Hegota",
+          "statusHistory": [
+            {
+              "status": "Considered",
+              "call": "acdc/171",
+              "date": "2025-12-11"
+            },
+            {
+              "status": "Scheduled",
+              "call": "acdc/175",
+              "date": "2026-02-19"
+            },
+            {
+              "status": "Declined",
+              "call": "acdc/193",
+              "date": "2026-12-10"
+            }
+          ],
+          "isHeadliner": true,
+          "wasHeadlinerCandidate": true,
+          "presentationHistory": [
+            {
+              "type": "headliner_proposal",
+              "link": "https://ethereum-magicians.org/t/hegota-headliner-proposal-focil-eip-7805/27604",
+              "date": "2026-01-27"
+            },
+            {
+              "type": "headliner_presentation",
+              "call": "acdc/174",
+              "date": "2026-02-05"
+            }
+          ],
+          "champions": [
+            {
+              "name": "Jihoon Song",
+              "discord": "jih2nn"
+            },
+            {
+              "name": "soispoke",
+              "discord": "soispoke"
+            }
+          ]
+        }
+      ],
+      "laymanDescription": "FOCIL empowers multiple validators to mandate the inclusion of specific transactions in each block, thereby improving the network's censorship resistance properties.",
+      "northStarAlignment": {
+        "scaleL1": {
+          "description": "Ethereum currently relies on local block builders to preserve censorship resistance. However, depending on local block builders comes at a cost to performance and incentives, which may conflict with scaling throughput. FOCIL is crucial in L1 scaling because it helps decouple local block building from censorship resistance."
+        },
+        "scaleBlobs": {
+          "description": "A more censorship-resistant L1 provides better foundation for Layer 2 settlement guarantees, and allows to shorten the exit time window for optimistic rollups."
+        },
+        "improveUX": {
+          "description": "Provides strong guarantees against transaction censorship and ensures fair access to block space for all users regardless of transaction content."
+        }
+      },
+      "stakeholderImpacts": {
+        "endUsers": {
+          "description": "Strong protection against transaction censorship for all end users, guaranteed inclusion for valid transactions, and improved confidence in Ethereum's credible neutrality."
+        },
+        "appDevs": {
+          "description": "Can build applications with stronger inclusion guarantees and reduced concerns about application-specific censorship."
+        },
+        "walletDevs": {
+          "description": "Can provide users with stronger transaction inclusion guarantees and better protection against selective censorship."
+        },
+        "toolingInfra": {
+          "description": "Censorship monitoring tools, inclusion list analysis, and validator behavior tracking systems need major updates after FOCIL implementation."
+        },
+        "layer2s": {
+          "description": "More censorship-resistant L1 settlement provides stronger guarantees for Layer 2 transaction processing, bridge operations, and reduces rollup challenge period risks."
+        },
+        "stakersNodes": {
+          "description": "Validators must now build inclusion lists according to the protocol rules, and attesters must enforce inclusion lists conditions are satisfied before voting for a block."
+        },
+        "clClients": {
+          "description": "Major implementation work required for inclusion lists propagation and enforcement, including fork-choice modifications."
+        },
+        "elClients": {
+          "description": "Need build inclusion lists, to update the execution payload with inclusion list transactions, and communicate with the consensus layer."
+        }
+      },
+      "benefits": [
+        "Provides strong censorship resistance guarantees",
+        "Ensures fair access to block space for all users",
+        "Strengthens Ethereum's credible neutrality"
+      ],
+      "tradeoffs": null,
+      "requires": [
+        2718,
+        7685,
+        7732,
+        7928,
+        7934,
+        8037
+      ]
+    },
+    {
+      "id": 7928,
+      "title": "EIP-7928: Block-Level Access Lists",
+      "status": "Last Call",
+      "description": "Enforced block access lists with state locations and post-transaction state diffs",
+      "type": "Standards Track",
+      "category": "Core",
+      "createdDate": "2025-03-31",
+      "discussionLink": "https://ethereum-magicians.org/t/eip-7928-block-level-access-lists/23337",
+      "reviewer": "bot",
+      "layer": "EL",
+      "forkRelationships": [
+        {
+          "forkName": "Glamsterdam",
+          "statusHistory": [
+            {
+              "status": "Scheduled",
+              "call": null,
+              "date": null
+            }
+          ],
+          "isHeadliner": true,
+          "wasHeadlinerCandidate": true,
+          "presentationHistory": [
+            {
+              "type": "headliner_proposal",
+              "link": "https://ethereum-magicians.org/t/eip-7928-block-level-access-lists-the-case-for-glamsterdam/24343",
+              "date": "2025-05-26"
+            },
+            {
+              "date": "2025-06-05",
+              "type": "headliner_presentation",
+              "call": "acde/213"
+            }
+          ],
+          "champions": [
+            {
+              "name": "Toni Wahrstätter",
+              "discord": "nero_eth"
+            }
+          ]
+        }
+      ],
+      "laymanDescription": "This introduces access lists at the block level rather than individual transactions, dramatically reducing gas costs for applications that access similar state and enabling new optimization patterns.",
+      "northStarAlignment": {
+        "scaleL1": {
+          "description": "Significantly reduces gas costs for state access through block-level optimization, improving overall network efficiency and throughput."
+        },
+        "improveUX": {
+          "description": "Lower gas costs for complex applications and improved predictability for applications with similar state access patterns."
+        }
+      },
+      "stakeholderImpacts": {
+        "endUsers": {
+          "description": "Lower gas costs for complex applications, especially DeFi protocols and applications that access similar state across multiple transactions."
+        },
+        "appDevs": {
+          "description": "Can optimize applications for block-level access patterns, significantly reduce gas costs for state-heavy applications, and enable new design patterns."
+        },
+        "walletDevs": {
+          "description": "Indirect benefits through lower gas costs for applications, but minimal direct impact on wallet development."
+        },
+        "toolingInfra": {
+          "description": "Gas estimation tools, transaction simulation, and optimization analysis need updates to handle block-level access list patterns."
+        },
+        "layer2s": {
+          "description": "More efficient state access in Layer 2 settlement transactions and optimized bridge operations."
+        },
+        "stakersNodes": {
+          "description": "More efficient block processing due to optimized state access patterns, reducing computational overhead."
+        },
+        "clClients": {
+          "description": "No direct impact on consensus layer operations as this affects execution layer state access optimization."
+        },
+        "elClients": {
+          "description": "Significant implementation work required for block-level access list management, state access optimization, and gas accounting updates."
+        }
+      },
+      "benefits": [
+        "Dramatically reduces gas costs for state-heavy applications",
+        "Enables new optimization patterns for developers",
+        "Improves block processing efficiency",
+        "Provides more predictable gas costs for complex applications"
+      ],
+      "tradeoffs": null,
+      "supportingDocuments": [
+        {
+          "label": "blockaccesslist.xyz",
+          "url": "https://blockaccesslist.xyz"
+        }
+      ]
+    },
+    {
+      "id": 8141,
+      "title": "EIP-8141: Frame Transaction",
+      "status": "Draft",
+      "description": "Add frame abstraction for transaction validation, execution, and gas payment",
+      "type": "Standards Track",
+      "category": "Core",
+      "createdDate": "2026-01-29",
+      "discussionLink": "https://ethereum-magicians.org/t/frame-transaction/27617",
+      "reviewer": "bot",
+      "layer": "EL",
+      "forkRelationships": [
+        {
+          "forkName": "Hegota",
+          "statusHistory": [
+            {
+              "status": "Considered",
+              "call": "acde/233",
+              "date": "2026-03-26",
+              "timestamp": 5871
+            },
+            {
+              "status": "Scheduled",
+              "call": "acde/244",
+              "date": "2026-08-27"
+            }
+          ],
+          "isHeadliner": true,
+          "wasHeadlinerCandidate": true,
+          "champions": [
+            {
+              "name": "Felix Lange",
+              "discord": "fjl"
+            },
+            {
+              "name": "lightclient",
+              "discord": "lightclient"
+            }
+          ],
+          "presentationHistory": [
+            {
+              "type": "headliner_proposal",
+              "link": "https://ethereum-magicians.org/t/hegota-headliner-proposal-frame-transaction/27618",
+              "date": "2026-01-29"
+            },
+            {
+              "type": "headliner_presentation",
+              "call": "acde/229",
+              "date": "2026-01-29"
+            }
+          ]
+        }
+      ],
+      "laymanDescription": "A new transaction type that lets smart accounts verify transactions themselves instead of relying on traditional signatures. This enables post-quantum security, flexible wallet features like social recovery, and native gas sponsorship.",
+      "northStarAlignment": {
+        "improveUX": {
+          "description": "Enables native account abstraction with flexible wallets supporting social recovery, multi-sig, spending limits, and gas sponsorship without intermediaries."
+        }
+      },
+      "stakeholderImpacts": {
+        "endUsers": {
+          "description": "Better wallet UX with flexible security options, gas sponsorship, and future-proof post-quantum protection."
+        },
+        "appDevs": {
+          "description": "Native AA infrastructure simplifies onboarding flows and enables new transaction patterns."
+        },
+        "walletDevs": {
+          "description": "Must implement new transaction type and frame-based validation; provides path to advanced wallet features."
+        },
+        "toolingInfra": {
+          "description": "Block explorers and indexers need to parse new transaction format and per-frame receipts."
+        },
+        "layer2s": {
+          "description": "Can adopt same transaction type for cross-layer AA consistency."
+        },
+        "stakersNodes": {
+          "description": "Mempool implementations need validation rules per ERC-7562 to prevent DoS."
+        },
+        "clClients": {
+          "description": "No direct changes required."
+        },
+        "elClients": {
+          "description": "Significant implementation: new tx type, APPROVE opcode, TXPARAM opcodes, frame execution loop, and receipt changes."
+        }
+      },
+      "benefits": [
+        "Provides off-ramp from ECDSA to post-quantum secure signature schemes",
+        "Enables native account abstraction without separate mempool or bundlers",
+        "Allows gas sponsorship where third parties pay transaction fees",
+        "Supports flexible wallet features like social recovery and multi-sig"
+      ],
+      "tradeoffs": [
+        "Introduces new DoS vectors requiring ERC-7562 style mempool restrictions",
+        "Changes ORIGIN opcode behavior for frame transactions"
+      ],
+      "requires": [
+        1559,
+        2718,
+        2780,
+        3529,
+        3607,
+        4844,
+        7594,
+        7702,
+        7708,
+        7778,
+        7825,
+        7851,
+        7976,
+        8037
+      ]
+    }
+  ]
+}

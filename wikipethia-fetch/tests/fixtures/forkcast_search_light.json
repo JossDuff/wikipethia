@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "calls": [
+    {
+      "type": "acde",
+      "date": "2026-12-03",
+      "number": "250",
+      "path": "acde/250",
+      "meeting": "ACDE #250 - December 3, 2026",
+      "entries": [
+        {
+          "kind": "highlight",
+          "timestamp": "00:10:00",
+          "text": "Hoodi fork December 15; missing Reth (EL) and Prysm/Grandine (CL) releases",
+          "category": "fork_status_and_schedule"
+        },
+        {
+          "kind": "highlight",
+          "timestamp": "00:11:26",
+          "text": "Glamsterdam mainnet penciled in January 26, 2027 (epoch 505600); confirmed post-Hoodi success",
+          "category": "fork_status_and_schedule"
+        },
+        {
+          "kind": "highlight",
+          "timestamp": "00:15:03",
+          "text": "FOCIL champions (Thomas/soispoke and Jihoon) withdrawing support for FOCIL as Hegota headliner; citing concrete classical cryptography threats from frontier AI labs",
+          "category": "hegota_scope"
+        },
+        {
+          "kind": "action",
+          "timestamp": "00:14:18",
+          "text": "CL teams: post Heze (CL) scope thoughts on Ben's R&D Discord post by Tuesday ahead of ACDC",
+          "owner": "CL client teams"
+        },
+        {
+          "kind": "target",
+          "timestamp": "00:10:18",
+          "text": "Hoodi fork — December 15, 2026"
+        },
+        {
+          "kind": "decision",
+          "timestamp": "00:11:26",
+          "text": "Glamsterdam mainnet target: January 26, 2027 (epoch 505600), contingent on clean Hoodi fork"
+        },
+        {
+          "kind": "decision",
+          "timestamp": "00:35:46",
+          "text": "All 6 EL clients prefer removing FOCIL from Hegota; the formal decision is for ACDC next week"
+        },
+        {
+          "kind": "note",
+          "timestamp": "00:09:01",
+          "heading": "New ACDE Facilitators",
+          "text": "New ACDE Facilitators\nToni Wahrstaetter and Marc (wolovim) are joining Ansgar to help facilitate future ACDE calls.\n- Ansgar announced that Toni and Marc have agreed to join as co-facilitators for ACDE.\n- Exact responsibilities will be figured out over time."
+        },
+        {
+          "kind": "note",
+          "timestamp": "00:09:54",
+          "heading": "Glamsterdam: Hoodi Fork and Mainnet Date",
+          "text": "Glamsterdam: Hoodi Fork and Mainnet Date\nHoodi fork confirmed for December 15; mainnet penciled in for January 26 (epoch 505600), contingent on Hoodi success.\n- Hoodi fork is scheduled for December 15 as decided on last week's ACDC.\n  - Most client releases are out; EL still missing Reth, CL missing Prysm and Grandine releases.\n  - Blog post updated with latest images; expectation is all releases out by end of day.\n- Barnabas proposed penciling in mainnet for January 26 at epoch 505600.\n  - Rationale: gives client teams enough time to ship maintenance releases before the end-of-year holidays.\n  - Date is contingent on Hoodi forking successfully without issues.\n- No objections from core devs on the penciled-in mainnet date.\n- Sepolia genesis sync issue flagged as an FYI; Sepolia is nearing end of life, so issues are expected."
+        }
+      ]
+    },
+    {
+      "type": "acdt",
+      "date": "2026-07-13",
+      "number": "087",
+      "path": "acdt/087",
+      "breakout": "cl",
+      "meeting": "ACDT #87 - CL Breakout - July 13, 2026",
+      "entries": [
+        {
+          "kind": "decision",
+          "timestamp": "00:14:19",
+          "text": "Skip-slot head reward behavior kept as originally designed (attestations across gaps fail head reward); no spec change to reward propagation semantics"
+        },
+        {
+          "kind": "action",
+          "timestamp": "00:06:18",
+          "text": "Review and approve consensus-specs PRs #5442 and #5443",
+          "owner": "CL teams"
+        }
+      ]
+    },
+    {
+      "type": "acdt",
+      "date": "2026-07-13",
+      "number": "087",
+      "path": "acdt/087",
+      "meeting": "ACDT #87 - July 13, 2026",
+      "entries": [
+        {
+          "kind": "highlight",
+          "timestamp": "00:08:57",
+          "text": "Glamsterdam devnet-6 running at ~80%+ participation overall",
+          "category": "fork_status_and_schedule"
+        },
+        {
+          "kind": "highlight",
+          "timestamp": "00:09:47",
+          "text": "Lodestar/Erigon and Lodestar/Besu nodes stuck after fork; Lodestar/Besu restarted and recovered",
+          "category": "fork_status_and_schedule"
+        }
+      ]
+    }
+  ]
+}
