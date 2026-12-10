@@ -363,14 +363,23 @@ question = "Why is Ethereum building its own zkVM, leanVM, instead of using an e
 expect = ["ethlabs/writings/demystifying-leanvm-part-1"]
 
 [[questions]]
-# Coverage for Forkcast's call summaries. Decided across two calls a week
-# apart and, outside chat, written down nowhere else: on ACDE #250 the
-# champions withdrew and the EL clients agreed, and ACDC #193 made it formal.
-# Written from the two summaries' key decisions; either call answers it.
+# Decided across two calls a week apart: on ACDE #250 the champions withdrew
+# and the EL clients agreed, and ACDC #193 made it formal. Written from the
+# two Forkcast summaries' key decisions, and either answers it — but so does
+# the ACDE #250 thread on EthMagicians, which records the same call twice:
+# Zoom's summary (it says "Fossil" for FOCIL nearly throughout) and the
+# EIPsInsight recap under it. One answer in four places.
 question = "Why was FOCIL dropped from the Hegota upgrade?"
 # https://forkcast.org/calls/acde/250
 # https://forkcast.org/calls/acdc/193
-expect_any = [["forkcast/calls/acde/250", "forkcast/calls/acdc/193"]]
+# https://ethereum-magicians.org/t/all-core-devs-execution-acde-250-december-3-2026/30463/2
+# https://ethereum-magicians.org/t/all-core-devs-execution-acde-250-december-3-2026/30463/4
+expect_any = [[
+    "forkcast/calls/acde/250",
+    "forkcast/calls/acdc/193",
+    "ethmagicians/post/77792",
+    "ethmagicians/post/77795",
+]]
 
 # ---- Chat questions ------------------------------------------------------
 # Answered only in the Eth R&D Discord archive, so each sets `scope` and is

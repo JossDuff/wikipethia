@@ -28,7 +28,9 @@
 //! it; the raw transcripts and chat logs are not ingested at all.
 //!
 //! No checkpoint: every sync fetches all three files, so there is no state
-//! to carry and an Ok sync always leaves the whole mirror on disk.
+//! to carry and an Ok sync always leaves the whole mirror on disk. The three
+//! are kept or refused together — a reply is written only once all of them
+//! have been read into documents the way the index will read them.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -36,6 +38,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use wikipethia_core::{CoreError, Document};
 
@@ -86,42 +89,102 @@ impl ForkcastAdapter {
         self.data_dir.join(index.name)
     }
 
+    fn url(&self, index: &Index) -> String {
+        format!("{}{}", self.base_url, index.path)
+    }
+
+    /// Why a reply is not being kept. Refusals happen before the first
+    /// write, so the mirror is whatever it was.
+    fn refusal(&self, index: &Index, saw: &str) -> FetchError {
+        FetchError::Shape(format!(
+            "{} did not return Forkcast's `{}` index as this adapter reads it: {saw}. Refusing \
+             to keep it as {}/{}; nothing on disk was changed. The site has probably changed — \
+             {}/llms.txt describes what it serves",
+            self.url(index),
+            index.list,
+            self.source_id,
+            index.name,
+            self.base_url
+        ))
+    }
+
     /// The reply as JSON, build stamp removed — or a refusal. A moved
     /// endpoint answers with the site's HTML shell, and a broken build could
     /// publish an index with nothing in it; written over the copy on disk,
     /// either would have the next index run delete every document this
     /// source holds.
-    fn checked(&self, url: &str, index: &Index, text: &str) -> Result<Value, FetchError> {
-        let refuse = |saw: &str| {
-            FetchError::Shape(format!(
-                "{url} returned {saw}, not Forkcast's `{}` index — refusing to keep it as \
-                 {}/{}. The site has probably changed; {}/llms.txt describes what it serves",
-                index.list, self.source_id, index.name, self.base_url
-            ))
-        };
-        let body = text.trim_start_matches('\u{feff}');
+    fn checked(&self, index: &Index, text: &str) -> Result<Value, FetchError> {
+        let body = unmarked(text);
         let mut value: Value = serde_json::from_str(body).map_err(|_| {
             let opening = body.chars().take(512).collect::<String>().to_ascii_lowercase();
             if opening.contains("<!doctype html") || opening.contains("<html") {
-                refuse("an HTML page")
+                self.refusal(index, "an HTML page")
             } else {
-                refuse("something that is not JSON")
+                self.refusal(index, "something that is not JSON")
             }
         })?;
         match value.get(index.list).and_then(Value::as_array) {
             Some(records) if !records.is_empty() => {}
-            Some(_) => return Err(refuse("an empty list")),
-            None => return Err(refuse("JSON without that list")),
+            Some(_) => return Err(self.refusal(index, "an empty list")),
+            None => return Err(self.refusal(index, "JSON without that list")),
         }
         strip_build_stamp(&mut value);
         Ok(value)
+    }
+
+    /// Whether the three replies, read the way `parse_file` will read them,
+    /// still come out as documents — and if not, which index is at fault.
+    ///
+    /// [`Self::checked`] cannot tell. Nearly every field below the top-level
+    /// list is optional, so an index whose inner fields were renamed passes
+    /// it and then parses to no documents without an error — which the
+    /// index's deletion pass reads as "all removed upstream". And one record
+    /// of the wrong shape fails its whole file. Both are caught here, before
+    /// anything is written, so the copy on disk stays the last one that
+    /// indexed.
+    fn vet(&self, calls: &Value, eips: &Value, upgrades: &Value) -> Result<(), FetchError> {
+        let calls: Vec<Call> = records(calls, &CALLS).map_err(|why| self.refusal(&CALLS, &why))?;
+        let listed = calls.len();
+        if self.call_documents(calls).is_empty() {
+            return Err(self.refusal(
+                &CALLS,
+                &format!("{listed} calls, none with a summary in the fields it reads"),
+            ));
+        }
+
+        let eips: Vec<Eip> = records(eips, &EIPS).map_err(|why| self.refusal(&EIPS, &why))?;
+        let upgrades: Vec<Upgrade> =
+            records(upgrades, &UPGRADES).map_err(|why| self.refusal(&UPGRADES, &why))?;
+        if self.eip_documents(&eips, &upgrades).is_empty() {
+            return Err(self.refusal(
+                &EIPS,
+                &format!("{} EIP records, none saying anything in the fields it reads", eips.len()),
+            ));
+        }
+        // The join the upgrade documents exist for. It rests on a field in
+        // each file, so a rename in either leaves every upgrade listing no
+        // EIPs — documents still, and empty ones.
+        if !upgrades.iter().any(|upgrade| !upgrade.tracked(&eips).is_empty()) {
+            return Err(self.refusal(
+                &UPGRADES,
+                "upgrades none of which an EIP record names as its fork — a field renamed \
+                 here or in the EIP index",
+            ));
+        }
+        if self.upgrade_documents(&upgrades, &eips).is_empty() {
+            return Err(self.refusal(
+                &UPGRADES,
+                &format!("{} upgrades, none with a date", upgrades.len()),
+            ));
+        }
+        Ok(())
     }
 
     /// The copy on disk, build stamp removed. `None` when there is none, or
     /// it does not read as JSON — which is then simply replaced.
     fn held(&self, index: &Index) -> Option<Value> {
         let text = fs::read_to_string(self.raw_path(index)).ok()?;
-        let mut value: Value = serde_json::from_str(&text).ok()?;
+        let mut value: Value = serde_json::from_str(unmarked(&text)).ok()?;
         strip_build_stamp(&mut value);
         Some(value)
     }
@@ -202,14 +265,18 @@ impl ForkcastAdapter {
     /// in the index are bare metadata copied from the EIP — those are the
     /// `eips` source's to hold, and a second copy here would only compete
     /// with the specification in a result list.
-    fn eip_documents(&self, eips: &[Eip]) -> Vec<Document> {
+    ///
+    /// The upgrades are here for their activation dates: a standing recorded
+    /// before Forkcast kept dates is dated by the day its upgrade shipped
+    /// (see [`Eip::day`]).
+    fn eip_documents(&self, eips: &[Eip], upgrades: &[Upgrade]) -> Vec<Document> {
+        let activations: Vec<(&str, String)> = upgrades
+            .iter()
+            .filter_map(|upgrade| Some((upgrade.id.as_str(), upgrade.activated()?)))
+            .collect();
         let mut docs = Vec::new();
         for eip in eips.iter().filter(|eip| eip.says_something()) {
-            let published = eip
-                .last_stage_change()
-                .or_else(|| iso_day(&eip.created_date))
-                .map(midnight)
-                .unwrap_or_default();
+            let published = eip.day(&activations).map(|day| midnight(&day)).unwrap_or_default();
             if published.is_empty() {
                 eprintln!("warn: {}/eips/{} has no usable date", self.source_id, eip.id);
             }
@@ -228,32 +295,23 @@ impl ForkcastAdapter {
 
     /// One document per network upgrade: what the site's upgrade page shows,
     /// including which EIPs stand at which stage — joined from the EIP
-    /// index, the one place two files meet.
-    ///
-    /// The join is also where an upcoming upgrade gets its date. The file
-    /// carries none but the site's build time, and dating a document by that
-    /// would rewrite it on every deploy; the last time one of its EIPs
-    /// changed stage is when its scope last moved.
-    fn upgrade_documents(&self, upgrades: Vec<Upgrade>, eips: &[Eip]) -> Vec<Document> {
+    /// index, which is also where an upgrade that has not shipped gets its
+    /// date (see [`Upgrade::day`]).
+    fn upgrade_documents(&self, upgrades: &[Upgrade], eips: &[Eip]) -> Vec<Document> {
         let mut docs = Vec::new();
         for upgrade in upgrades {
+            // Listed before any of its EIPs has a dated standing: nothing
+            // here says when, and a result without a date cannot be weighed
+            // against the ones it disagrees with. It is indexed once it has
+            // one.
+            let Some(day) = upgrade.day(eips) else {
+                eprintln!(
+                    "warn: {}/upgrade/{} carries no date yet — not indexed",
+                    self.source_id, upgrade.id
+                );
+                continue;
+            };
             let tracked = upgrade.tracked(eips);
-            let activated = upgrade
-                .is_live()
-                .then(|| upgrade.activation_date_label.as_deref().and_then(label_date))
-                .flatten();
-            let scope_moved = tracked
-                .iter()
-                .filter_map(|(_, relationship)| relationship.last_change())
-                .max()
-                .map(str::to_string);
-            let published = activated
-                .or(scope_moved)
-                .map(|day| midnight(&day))
-                .unwrap_or_default();
-            if published.is_empty() {
-                eprintln!("warn: {}/upgrade/{} has no usable date", self.source_id, upgrade.id);
-            }
             // Only the upgrades Forkcast tracks have a page of their own.
             let url = match &upgrade.url {
                 Some(path) => format!("{}{path}", self.base_url),
@@ -263,7 +321,7 @@ impl ForkcastAdapter {
                 &format!("upgrade/{}", upgrade.id),
                 url,
                 upgrade.name.clone(),
-                published,
+                midnight(&day),
                 upgrade.render(&tracked),
             ));
         }
@@ -294,18 +352,28 @@ impl crate::Adapter for ForkcastAdapter {
     /// Three requests, always: there is nothing to walk and nothing to
     /// resume, so `limit`, `full` and `force` mean nothing here. A file is
     /// rewritten only when its records changed.
+    ///
+    /// All three are fetched and vetted before any is kept. The upgrade
+    /// documents are built from two of them, and a reply is only known to be
+    /// good once it has been read the way the index will read it.
     fn sync(
         &self,
         fetcher: &mut dyn Fetcher,
         _opts: &SyncIntent,
         _state: &SyncState,
     ) -> Result<(SyncStats, Option<SyncState>), FetchError> {
-        let mut stats = SyncStats::default();
-        for index in INDEXES {
-            let url = format!("{}{}", self.base_url, index.path);
-            let text = fetcher.get_text(&url)?;
-            let fresh = self.checked(&url, index, &text)?;
+        let mut fetch = |index: &Index| -> Result<(String, Value), FetchError> {
+            let text = fetcher.get_text(&self.url(index))?;
+            let fresh = self.checked(index, &text)?;
+            Ok((text, fresh))
+        };
+        let calls = fetch(&CALLS)?;
+        let eips = fetch(&EIPS)?;
+        let upgrades = fetch(&UPGRADES)?;
+        self.vet(&calls.1, &eips.1, &upgrades.1)?;
 
+        let mut stats = SyncStats::default();
+        for (index, (text, fresh)) in INDEXES.into_iter().zip([calls, eips, upgrades]) {
             let dest = self.raw_path(index);
             let known = dest.exists();
             if self.held(index).is_some_and(|held| held == fresh) {
@@ -316,7 +384,7 @@ impl crate::Adapter for ForkcastAdapter {
                 path: self.data_dir.clone(),
                 source,
             })?;
-            write_atomic_bytes(&dest, text.as_bytes())?;
+            write_atomic_bytes(&dest, unmarked(&text).as_bytes())?;
             if known {
                 stats.updated += 1;
                 eprintln!("update {}/{}", self.source_id, index.name);
@@ -329,8 +397,8 @@ impl crate::Adapter for ForkcastAdapter {
     }
 
     /// The index's deletion pass reads "no document" as "removed upstream".
-    /// With one of the three files missing — a first sync that failed
-    /// partway — that would be a third of the source.
+    /// With one of the three files missing — a write that failed partway, a
+    /// file removed by hand — that would be a third of the source.
     fn mirror_complete(&self) -> bool {
         INDEXES.iter().all(|index| self.raw_path(index).exists())
     }
@@ -340,10 +408,15 @@ impl crate::Adapter for ForkcastAdapter {
         if name == CALLS.name {
             Ok(self.call_documents(read_records(path, &CALLS)?))
         } else if name == EIPS.name {
-            Ok(self.eip_documents(&read_records::<Eip>(path, &EIPS)?))
+            // Each of these two reads the other: an upgrade lists its EIPs,
+            // and an EIP's undated standing is dated by its upgrade. With
+            // the other file missing that is an error, not documents that
+            // are quietly emptier or older than they should be.
+            let upgrades: Vec<Upgrade> = read_records(&path.with_file_name(UPGRADES.name), &UPGRADES)?;
+            Ok(self.eip_documents(&read_records::<Eip>(path, &EIPS)?, &upgrades))
         } else if name == UPGRADES.name {
             let eips: Vec<Eip> = read_records(&path.with_file_name(EIPS.name), &EIPS)?;
-            Ok(self.upgrade_documents(read_records(path, &UPGRADES)?, &eips))
+            Ok(self.upgrade_documents(&read_records::<Upgrade>(path, &UPGRADES)?, &eips))
         } else {
             Err(CoreError::Parse(format!(
                 "{} is not one of Forkcast's indexes",
@@ -359,17 +432,44 @@ fn strip_build_stamp(value: &mut Value) {
     }
 }
 
+/// A reply or a file without a leading byte-order mark, which is not part
+/// of the JSON and which `serde_json` will not read past.
+fn unmarked(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
+
 /// The records of one index file on disk.
-fn read_records<T: for<'de> Deserialize<'de>>(path: &Path, index: &Index) -> Result<Vec<T>, CoreError> {
+fn read_records<T: DeserializeOwned>(path: &Path, index: &Index) -> Result<Vec<T>, CoreError> {
     let text = fs::read_to_string(path)
         .map_err(|e| CoreError::Parse(format!("reading {}: {e}", path.display())))?;
-    let mut root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
-    let records = root
-        .get_mut(index.list)
-        .map(Value::take)
-        .ok_or_else(|| CoreError::Parse(format!("{} has no `{}` list", path.display(), index.list)))?;
-    serde_json::from_value(records)
-        .map_err(|e| CoreError::Parse(format!("{}: `{}`: {e}", path.display(), index.list)))
+    let root: Value = serde_json::from_str(unmarked(&text))?;
+    records(&root, index).map_err(|why| CoreError::Parse(format!("{}: {why}", path.display())))
+}
+
+/// An index's records, each read on its own: one that does not fit is named
+/// by its position and its `path` or `id`, which the whole list read in one
+/// go would not say.
+fn records<T: DeserializeOwned>(root: &Value, index: &Index) -> Result<Vec<T>, String> {
+    let list = root
+        .get(index.list)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("no `{}` list", index.list))?;
+    list.iter()
+        .enumerate()
+        .map(|(at, record)| {
+            T::deserialize(record).map_err(|e| {
+                let name = ["path", "id"]
+                    .iter()
+                    .find_map(|key| record.get(key))
+                    .map(|name| match name {
+                        Value::String(name) => format!(" ({name})"),
+                        other => format!(" ({other})"),
+                    })
+                    .unwrap_or_default();
+                format!("`{}` record {}{name} does not fit: {e}", index.list, at + 1)
+            })
+        })
+        .collect()
 }
 
 /// `YYYY-MM-DD`, and nothing else: the only date shape these files use.
@@ -389,14 +489,31 @@ fn midnight(day: &str) -> String {
 
 /// An activation label — `"Dec 3, 2025"` — as `YYYY-MM-DD`. The
 /// site calls this field display text, and for an upgrade that has not
-/// shipped it is `"TBD"` or a bare year; those are `None`.
+/// shipped it is `"TBD"` or a bare year; those are `None`. Display text is
+/// also free to spell the month out, so any unambiguous opening of its name
+/// is taken: `Sep`, `Sept.`, `September`.
 fn label_date(label: &str) -> Option<String> {
     const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
     ];
     let (month_day, year) = label.trim().split_once(", ")?;
     let (month, day) = month_day.split_once(' ')?;
-    let month = MONTHS.iter().position(|name| *name == month)? + 1;
+    let month = month.trim_end_matches('.').to_ascii_lowercase();
+    let month = MONTHS
+        .iter()
+        .position(|name| month.len() >= 3 && name.starts_with(&month))?
+        + 1;
     let day: u32 = day.parse().ok()?;
     let year: u32 = year.parse().ok()?;
     ((1..=31).contains(&day) && (1000..=9999).contains(&year))
@@ -705,6 +822,13 @@ impl ForkRelationship {
             .max()
     }
 
+    /// Whether the stage the EIP stands at now is one Forkcast dated.
+    fn current_is_dated(&self) -> bool {
+        self.status_history
+            .last()
+            .is_some_and(|change| change.date.as_deref().and_then(iso_day).is_some())
+    }
+
     fn render(&self, blocks: &mut Vec<String>) {
         let current = self.current().map(stage).unwrap_or("no stage recorded");
         blocks.push(format!("### {}: {current}", self.fork_name));
@@ -811,11 +935,33 @@ impl Eip {
             || !self.faq.is_empty()
     }
 
-    fn last_stage_change(&self) -> Option<&str> {
+    /// The day the newest thing this record says dates from, given the
+    /// activation day of each upgrade that has shipped, by id.
+    ///
+    /// A stage change carries its date. A standing recorded before Forkcast
+    /// kept dates carries none; where its upgrade has shipped, it was
+    /// certainly so by the day that upgrade activated, and that day is used.
+    /// The EIP's creation date can be years before the decision the record
+    /// states, so it is left for a record with nothing better: prose and no
+    /// standing, or an undated standing in an upgrade still ahead, which
+    /// nothing bounds.
+    fn day(&self, activations: &[(&str, String)]) -> Option<String> {
         self.fork_relationships
             .iter()
-            .filter_map(ForkRelationship::last_change)
+            .flat_map(|standing| {
+                let changed = standing.last_change().map(str::to_string);
+                let shipped = (!standing.current_is_dated())
+                    .then(|| {
+                        activations
+                            .iter()
+                            .find(|(id, _)| standing.fork_name.eq_ignore_ascii_case(id))
+                            .map(|(_, day)| day.clone())
+                    })
+                    .flatten();
+                [changed, shipped].into_iter().flatten()
+            })
             .max()
+            .or_else(|| iso_day(&self.created_date).map(str::to_string))
     }
 
     /// Where the EIP stands in an upgrade, by the upgrade's id (`hegota`).
@@ -927,6 +1073,29 @@ impl Upgrade {
         self.status == "Live"
     }
 
+    /// The day it activated on mainnet — once it has, and its label reads
+    /// as a date.
+    fn activated(&self) -> Option<String> {
+        self.is_live()
+            .then(|| self.activation_date_label.as_deref().and_then(label_date))
+            .flatten()
+    }
+
+    /// The day this upgrade's record dates from: its activation once it has
+    /// shipped; before that, the last day one of its EIPs changed stage,
+    /// which is when its scope last moved. The file's only timestamp is the
+    /// site's build time, and dating a document by that would rewrite it on
+    /// every deploy. `None` while nothing about the upgrade carries a date.
+    fn day(&self, eips: &[Eip]) -> Option<String> {
+        self.activated().or_else(|| {
+            eips.iter()
+                .filter_map(|eip| eip.standing_in(&self.id))
+                .filter_map(ForkRelationship::last_change)
+                .max()
+                .map(str::to_string)
+        })
+    }
+
     /// The EIPs with a standing in this upgrade, lowest number first.
     fn tracked<'a>(&self, eips: &'a [Eip]) -> Vec<(&'a Eip, &'a ForkRelationship)> {
         let mut tracked: Vec<_> = eips
@@ -976,10 +1145,20 @@ impl Upgrade {
         }
         // The site's own caveat about this field, kept attached to the
         // number: it is the kind of date that gets quoted as a schedule.
+        // And a second one, ours. The estimate moves without any EIP
+        // changing stage, so it can be newer than the day this record is
+        // dated by (see `day`) — and a reader told to take a projection as
+        // of its document's date would otherwise place it there.
         if let Some(projected) = self.projected_activation.as_deref().and_then(iso_day) {
+            let undated = if self.is_live() {
+                ""
+            } else {
+                " Forkcast does not say when it made this estimate; this record's date is the \
+                 day the upgrade's EIP list last changed, which can be earlier."
+            };
             facts.push(format!(
-                "Projected mainnet activation: {projected} — Forkcast's planning estimate, \
-                 not an announced date."
+                "Projected mainnet activation: {projected} — Forkcast's current planning \
+                 estimate, not an announced date.{undated}"
             ));
         }
         if !self.highlights.trim().is_empty() {
@@ -1058,6 +1237,13 @@ mod tests {
     fn an_activation_label_is_a_date_only_once_the_upgrade_has_one() {
         assert_eq!(label_date("Dec 3, 2025").as_deref(), Some("2025-12-03"));
         assert_eq!(label_date("Sep 15, 2022").as_deref(), Some("2022-09-15"));
+        // Display text, so the month may be spelled out or abbreviated otherwise.
+        assert_eq!(label_date("Sept 15, 2022").as_deref(), Some("2022-09-15"));
+        assert_eq!(label_date("Sept. 15, 2022").as_deref(), Some("2022-09-15"));
+        assert_eq!(label_date("June 3, 2027").as_deref(), Some("2027-06-03"));
+        assert_eq!(label_date("may 7, 2025").as_deref(), Some("2025-05-07"));
+        // Too short to be one month: "Ju" opens June and July.
+        assert_eq!(label_date("Ju 3, 2027"), None);
         // What an upgrade that has not shipped carries instead.
         assert_eq!(label_date("TBD"), None);
         assert_eq!(label_date("2027"), None);

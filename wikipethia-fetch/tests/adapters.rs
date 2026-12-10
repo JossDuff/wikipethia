@@ -1815,7 +1815,7 @@ fn a_forkcast_sync_refuses_a_reply_that_is_not_the_index() {
             let result = adapter.sync(&mut web, &everything(), &SyncState::default());
             let err = result.err().unwrap_or_else(|| panic!("{path} accepted {body:?}"));
             assert!(
-                err.to_string().contains(&format!("not Forkcast's `{list}` index")),
+                err.to_string().contains(&format!("did not return Forkcast's `{list}` index")),
                 "{path} {body:?}: {err}"
             );
         }
@@ -1827,9 +1827,139 @@ fn a_forkcast_sync_refuses_a_reply_that_is_not_the_index() {
     }
 }
 
-/// A first sync that failed partway leaves a slice of the source. The files
-/// that did land are still indexable; the adapter just says the mirror is
-/// not whole, which is what keeps the deletion pass away from it.
+/// Still JSON, still a list of records — and no longer what this adapter
+/// reads. Almost every field below the list is optional, so a renamed one
+/// parses without complaint into no documents at all, which the index would
+/// take for "all removed upstream"; and one record of the wrong shape fails
+/// its whole file. A sync reads its replies into documents before keeping
+/// any of them, so both are refused while the last good copy is still the
+/// one on disk.
+#[test]
+fn a_forkcast_sync_refuses_an_index_it_cannot_read_into_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = synced_forkcast(dir.path());
+    let fixture = |name: &str| -> Value { serde_json::from_str(&fixture_text(name)).unwrap() };
+
+    // One action item owned by two teams, as a list where a name was.
+    let mut one_bad_record = fixture("forkcast_search_light.json");
+    assert_eq!(one_bad_record["calls"][0]["path"], "acde/250");
+    let entry = one_bad_record["calls"][0]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["kind"] == "action")
+        .unwrap();
+    entry["owner"] = serde_json::json!(["CL teams", "EL teams"]);
+
+    let renamed = |name: &str, field: &str, to: &str| {
+        let text = fixture_text(name);
+        assert!(text.contains(&format!("\"{field}\":")), "{name} has no {field}");
+        text.replace(&format!("\"{field}\":"), &format!("\"{to}\":"))
+    };
+
+    for (path, body, list, why) in [
+        (
+            "/search-light.json",
+            one_bad_record.to_string(),
+            "calls",
+            "`calls` record 1 (acde/250) does not fit: invalid type: sequence, expected a string",
+        ),
+        (
+            "/search-light.json",
+            renamed("forkcast_search_light.json", "entries", "items"),
+            "calls",
+            "3 calls, none with a summary in the fields it reads",
+        ),
+        // Prose still makes documents of these; what is gone is every EIP's
+        // standing, and with it each upgrade's list.
+        (
+            "/api/eips.json",
+            renamed("forkcast_eips.json", "forkRelationships", "forks"),
+            "upgrades",
+            "upgrades none of which an EIP record names as its fork — a field renamed here or in the EIP index",
+        ),
+        (
+            "/api/eips.json",
+            renamed("forkcast_eips.json", "title", "name"),
+            "eips",
+            "`eips` record 1 (1) does not fit: missing field `title`",
+        ),
+        (
+            "/api/upgrades.json",
+            renamed("forkcast_upgrades.json", "id", "slug"),
+            "upgrades",
+            "`upgrades` record 1 does not fit: missing field `id`",
+        ),
+    ] {
+        let mut web = forkcast_web();
+        web.texts.insert(format!("{FORKCAST}{path}"), body);
+        // A good reply in the same sync, with a change in it worth keeping:
+        // the three are one build of the site, kept or refused together.
+        if path != "/api/eips.json" {
+            let edited = fixture_text("forkcast_eips.json")
+                .replace("FOCIL empowers multiple validators", "FOCIL empowers a committee of validators");
+            web.texts.insert(format!("{FORKCAST}/api/eips.json"), edited);
+        }
+        let err = adapter
+            .sync(&mut web, &everything(), &SyncState::default())
+            .err()
+            .unwrap_or_else(|| panic!("{path} accepted: {why}"))
+            .to_string();
+        assert!(err.contains(&format!("did not return Forkcast's `{list}` index")), "{err}");
+        assert!(err.contains(why), "{err}");
+        assert!(err.contains("nothing on disk was changed"), "{err}");
+        for (_, fixture, name, _) in FORKCAST_INDEXES {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(name)).unwrap(),
+                fixture_text(fixture),
+                "{path}: {name} was rewritten"
+            );
+        }
+    }
+
+    // And on a first sync there is no slice of the source left behind.
+    let fresh = tempfile::tempdir().unwrap();
+    let adapter = forkcast_adapter(fresh.path());
+    let mut web = forkcast_web();
+    web.texts.insert(
+        format!("{FORKCAST}/api/upgrades.json"),
+        renamed("forkcast_upgrades.json", "id", "slug"),
+    );
+    assert!(adapter.sync(&mut web, &everything(), &SyncState::default()).is_err());
+    assert!(adapter.raw_files().is_err(), "a refused first sync kept something");
+}
+
+/// A byte-order mark in front of a reply is not part of its JSON. Kept on
+/// disk it would make the held copy unreadable to the comparison, and every
+/// sync after it a rewrite reported as a change.
+#[test]
+fn a_forkcast_reply_with_a_byte_order_mark_is_the_same_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = forkcast_adapter(dir.path());
+    let marked = || {
+        let mut web = FakeWeb::default();
+        for (path, fixture, _, _) in FORKCAST_INDEXES {
+            web.texts
+                .insert(format!("{FORKCAST}{path}"), format!("\u{feff}{}", fixture_text(fixture)));
+        }
+        web
+    };
+    let (stats, _) = adapter.sync(&mut marked(), &everything(), &SyncState::default()).unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (3, 0, 0));
+    let (stats, _) = adapter.sync(&mut marked(), &everything(), &SyncState::default()).unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (0, 0, 3));
+    // Nor is it a change when the mark comes and goes.
+    let (stats, _) = adapter
+        .sync(&mut forkcast_web(), &everything(), &SyncState::default())
+        .unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (0, 0, 3));
+    assert_eq!(adapter.parse_file(&dir.path().join("search-light.json")).unwrap().len(), 2);
+}
+
+/// A sync keeps all three files or none, so a mirror short of one is a
+/// write that failed partway or a file removed by hand. What is there is
+/// still indexable where it stands alone; the adapter just says the mirror
+/// is not whole, which is what keeps the deletion pass away from it.
 #[test]
 fn a_forkcast_mirror_missing_a_file_says_so() {
     let dir = tempfile::tempdir().unwrap();
@@ -1842,9 +1972,18 @@ fn a_forkcast_mirror_missing_a_file_says_so() {
         ["search-light.json", "upgrades.json"].map(|name| dir.path().join(name))
     );
     assert_eq!(adapter.parse_file(&dir.path().join("search-light.json")).unwrap().len(), 2);
-    // An upgrade is dated by its EIPs' stage changes. Without the EIP index
-    // that is an error, not a set of documents with no date.
+    // An upgrade lists its EIPs and is dated by their stage changes.
+    // Without the EIP index that is an error, not a set of documents with
+    // no list and no date.
     assert!(adapter.parse_file(&dir.path().join("upgrades.json")).is_err());
+
+    // And the other way about: an EIP's undated standing is dated by its
+    // upgrade, so without the upgrades it is an error, not older dates.
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = synced_forkcast(dir.path());
+    fs::remove_file(dir.path().join("upgrades.json")).unwrap();
+    assert!(!adapter.mirror_complete());
+    assert!(adapter.parse_file(&dir.path().join("eips.json")).is_err());
 
     let stray = dir.path().join("calls.json");
     fs::write(&stray, "{\"calls\": []}").unwrap();
@@ -1997,12 +2136,25 @@ fn a_forkcast_eip_record_is_a_document_only_when_it_says_something() {
     assert!(fixture_text("forkcast_eips.json").contains("jih2nn"));
     assert!(!body.contains("jih2nn"), "{body}");
 
-    // An inclusion recorded before Forkcast kept dates: the EIP's own.
+    // An inclusion recorded before Forkcast kept dates. Not the day the EIP
+    // was created (2024-05-07), a year before what the record states: the
+    // day Pectra activated, by which it was certainly so.
     let set_code = &docs[1];
-    assert_eq!(set_code.published, "2024-05-07T00:00:00Z");
+    assert_eq!(set_code.published, "2025-05-07T00:00:00Z");
     assert!(set_code.content.contains("### Pectra: Included\n\n- Included\n\n"), "{}", set_code.content);
 
-    // Prose and no standing in any upgrade: no inclusion section to show.
+    // The same in an upgrade still ahead has no such bound. Nothing dates
+    // it but the EIP — known to be early, and not guessed at.
+    let access_lists = &docs[3];
+    assert!(
+        access_lists.content.contains("### Glamsterdam: Scheduled for Inclusion (SFI)\n\n"),
+        "{}",
+        access_lists.content
+    );
+    assert_eq!(access_lists.published, "2025-03-31T00:00:00Z");
+
+    // Prose and no standing in any upgrade: no inclusion section to show,
+    // and nothing to date it by but the EIP.
     let stateless = &docs[0];
     assert_eq!(stateless.published, "2022-02-03T00:00:00Z");
     assert!(!stateless.content.contains("## Upgrade inclusion"), "{}", stateless.content);
@@ -2023,7 +2175,7 @@ fn a_forkcast_upgrade_lists_its_eips_and_is_dated_by_its_scope() {
     let ids: Vec<&str> = docs.iter().map(|doc| doc.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["the-merge", "fusaka", "glamsterdam", "hegota"].map(|id| format!("forkcast/upgrade/{id}"))
+        ["the-merge", "pectra", "fusaka", "glamsterdam", "hegota"].map(|id| format!("forkcast/upgrade/{id}"))
     );
 
     // Shipped: dated by its activation. No page of its own on the site.
@@ -2033,7 +2185,15 @@ fn a_forkcast_upgrade_lists_its_eips_and_is_dated_by_its_scope() {
     assert_eq!(merge.published, "2022-09-15T00:00:00Z");
     assert!(merge.content.ends_with("Status: Live.\nActivated on mainnet: Sep 15, 2022."), "{}", merge.content);
 
-    let fusaka = &docs[1];
+    let pectra = &docs[1];
+    assert_eq!(pectra.published, "2025-05-07T00:00:00Z");
+    assert!(
+        pectra.content.contains("## EIPs by inclusion stage\n\n### Included\n\n- EIP-7702: "),
+        "{}",
+        pectra.content
+    );
+
+    let fusaka = &docs[2];
     assert_eq!(fusaka.url, "https://forkcast.org/upgrade/fusaka");
     assert_eq!(fusaka.published, "2025-12-03T00:00:00Z");
     assert!(
@@ -2048,18 +2208,21 @@ fn a_forkcast_upgrade_lists_its_eips_and_is_dated_by_its_scope() {
 
     // Not shipped: FOCIL's decline on 2025-12-11 is the last dated change
     // among its EIPs here (EIP-7928's scheduling carries no date).
-    let glamsterdam = &docs[2];
+    let glamsterdam = &docs[3];
     assert_eq!(glamsterdam.title, "Glamsterdam Upgrade");
     assert_eq!(glamsterdam.url, "https://forkcast.org/upgrade/glamsterdam");
     assert_eq!(glamsterdam.published, "2025-12-11T00:00:00Z");
     let body = &glamsterdam.content;
-    // The estimate keeps the site's own caveat attached to it.
+    // The estimate keeps the site's own caveat attached to it, and one more:
+    // it moves without any EIP changing stage, so it is not an estimate "as
+    // of" the date above, which is how a projection is otherwise read.
     assert!(
         body.contains(
             "Status: Upcoming.\n\
              Mainnet activation: TBD.\n\
-             Projected mainnet activation: 2027-01-26 — Forkcast's planning estimate, not an \
-             announced date.\n\
+             Projected mainnet activation: 2027-01-26 — Forkcast's current planning estimate, \
+             not an announced date. Forkcast does not say when it made this estimate; this \
+             record's date is the day the upgrade's EIP list last changed, which can be earlier.\n\
              Hardfork meta thread: https://ethereum-magicians.org/t/eip-7773-glamsterdam-network-upgrade-meta-thread/21195\n\n\
              ## EIPs by inclusion stage\n\n\
              ### Scheduled for Inclusion (SFI)\n\n\
@@ -2075,7 +2238,7 @@ fn a_forkcast_upgrade_lists_its_eips_and_is_dated_by_its_scope() {
     assert!(!body.contains("EIP-8141"), "another upgrade's EIP:\n{body}");
 
     // The record names the fork "Hegota"; the upgrade is "Hegotá", id "hegota".
-    let hegota = &docs[3];
+    let hegota = &docs[4];
     assert_eq!(hegota.title, "Hegotá Upgrade");
     assert_eq!(hegota.published, "2026-12-10T00:00:00Z");
     assert!(
@@ -2086,4 +2249,29 @@ fn a_forkcast_upgrade_lists_its_eips_and_is_dated_by_its_scope() {
         "{}",
         hegota.content
     );
+}
+
+/// An upgrade listed before any of its EIPs has a dated standing has
+/// nothing to be dated by, and a result with no date cannot be weighed
+/// against the ones it disagrees with. It is left out until it has one —
+/// and it is no reason to refuse the rest.
+#[test]
+fn a_forkcast_upgrade_with_nothing_to_date_it_by_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = forkcast_adapter(dir.path());
+    let mut listed: Value = serde_json::from_str(&fixture_text("forkcast_upgrades.json")).unwrap();
+    listed["upgrades"].as_array_mut().unwrap().push(serde_json::json!({
+        "id": "i-star",
+        "name": "The upgrade after Hegotá",
+        "status": "Planning",
+        "activationDateLabel": "TBD",
+        "projectedActivation": "2028-01-12"
+    }));
+    let mut web = forkcast_web();
+    web.texts.insert(format!("{FORKCAST}/api/upgrades.json"), listed.to_string());
+    adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+
+    let docs = adapter.parse_file(&dir.path().join("upgrades.json")).unwrap();
+    assert_eq!(docs.len(), 5);
+    assert!(docs.iter().all(|doc| !doc.published.is_empty() && !doc.id.ends_with("/i-star")));
 }
