@@ -1,0 +1,82 @@
+{
+  "generatedAt": "2026-12-10T18:17:42.800Z",
+  "count": 5,
+  "upgrades": [
+    {
+      "id": "the-merge",
+      "name": "The Merge",
+      "status": "Live",
+      "description": "Transition to Proof of Stake, replacing energy-intensive proof-of-work mining with a more sustainable consensus mechanism.",
+      "tagline": "Transition to Proof of Stake.",
+      "activationDateLabel": "Sep 15, 2022",
+      "externalLink": "https://ethereum.org/roadmap/merge/"
+    },
+    {
+      "id": "pectra",
+      "name": "Pectra Upgrade",
+      "status": "Live",
+      "description": "Major upgrade introducing account abstraction (enabling smart contract functionality for regular accounts), validator experience improvements (higher balance limits, faster deposits, better exit controls), and blob scaling (doubled throughput for Layer 2 data). Named after the combination of \"Prague\" (execution layer upgrade, named after Devcon IV location) and \"Electra\" (consensus layer upgrade, named after a star in Taurus).",
+      "tagline": "Account abstraction, validator upgrades, and 2x blob throughput - making Ethereum faster and cheaper.",
+      "activationDateLabel": "May 7, 2025",
+      "activationDetails": {
+        "blockNumber": 22431084,
+        "epochNumber": 364032,
+        "slotNumber": 11649024
+      },
+      "metaEipLink": "https://ethereum-magicians.org/t/pectra-network-upgrade-meta-thread/16809",
+      "highlights": "Account abstraction (EIP-7702), staker upgrades, blob scaling",
+      "url": "/upgrade/pectra"
+    },
+    {
+      "id": "fusaka",
+      "name": "Fusaka Upgrade",
+      "status": "Live",
+      "description": "Major improvements to Ethereum's scalability and user experience, including PeerDAS for enhanced data availability. Named after the combination of \"Fulu\" (consensus layer upgrade, named after a star) and \"Osaka\" (execution layer upgrade, named after a Devcon location).",
+      "tagline": "PeerDAS enables nodes to specialize in storing data subsets, increasing capacity for Layer 2 networks.",
+      "activationDateLabel": "Dec 3, 2025",
+      "activationDetails": {
+        "blockNumber": 23935694,
+        "epochNumber": 411392,
+        "slotNumber": 13164544
+      },
+      "highlights": "PeerDAS (EIP-7594), gas limit increase, introduce BPOs",
+      "url": "/upgrade/fusaka"
+    },
+    {
+      "id": "glamsterdam",
+      "name": "Glamsterdam Upgrade",
+      "status": "Upcoming",
+      "description": "Major network upgrade featuring Block-level Access Lists and ePBS. Named after the combination of \"Amsterdam\" (execution layer upgrade, named after the previous Devconnect location) and \"Gloas\" (consensus layer upgrade, named after a star).",
+      "tagline": "ePBS (EIP-7732) and Block-Level Access Lists (EIP-7928)",
+      "activationDateLabel": "TBD",
+      "projectedActivation": "2027-01-26",
+      "metaEipLink": "https://ethereum-magicians.org/t/eip-7773-glamsterdam-network-upgrade-meta-thread/21195",
+      "clientTeamPerspectives": [
+        {
+          "teamName": "Besu",
+          "teamType": "EL",
+          "headlinerBlogPostUrl": "https://hackmd.io/@RoboCopsGoneMad/Ski-5cHLge",
+          "candidateBlogPostUrl": "https://hackmd.io/@RoboCopsGoneMad/GlamTiers"
+        },
+        {
+          "teamName": "Erigon",
+          "teamType": "EL",
+          "headlinerBlogPostUrl": "https://hackmd.io/@erigon/Glamsterdam_Headliners_View",
+          "candidateBlogPostUrl": "https://github.com/erigontech/erigon/wiki/Glamsterdam-PFI-stand"
+        }
+      ],
+      "url": "/upgrade/glamsterdam"
+    },
+    {
+      "id": "hegota",
+      "name": "Hegotá Upgrade",
+      "status": "Planning",
+      "description": "Future network upgrade currently in early planning stages. Named after the combination of \"Heze\" (consensus layer upgrade, named after a star) and \"Bogotá\" (execution layer upgrade, named after a Devcon location).",
+      "tagline": "Rescoping underway: FOCIL and Frame Tx SFI'd",
+      "activationDateLabel": "2027",
+      "projectedActivation": "2027-06-16",
+      "metaEipLink": "https://ethereum-magicians.org/t/eip-8081-hegota-network-upgrade-meta-thread/26876",
+      "url": "/upgrade/hegota"
+    }
+  ]
+}

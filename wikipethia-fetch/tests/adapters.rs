@@ -1,4 +1,4 @@
-//! Offline tests of the repo, feed, page and Discord-archive adapters: tarball
+//! Offline tests of the repo, feed, page, Discord-archive and Forkcast adapters: tarball
 //! unpack + filtering, change detection, deletion pass, commit-feed dates, RSS
 //! walk, per-file listing sync, and the parse paths. A fake Fetcher serves committed fixtures — no network, no
 //! git binary, anywhere.
@@ -10,8 +10,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use wikipethia_fetch::{
-    Adapter, DiscordArchiveAdapter, FeedAdapter, FetchError, Fetcher, PageAdapter, RepoAdapter,
-    SyncIntent, SyncState,
+    Adapter, DiscordArchiveAdapter, FeedAdapter, FetchError, Fetcher, ForkcastAdapter, PageAdapter,
+    RepoAdapter, SyncIntent, SyncState,
 };
 use serde_json::Value;
 
@@ -1699,4 +1699,579 @@ fn bridged_messages_are_credited_to_the_people_who_wrote_them() {
     let plain = channel.join("2021-04-10.json");
     fs::write(&plain, r#"[{"author": "a", "content": "hi", "created_at": "2021-04-10T10:00:00+00:00"}]"#).unwrap();
     assert!(!adapter.parse_file(&plain).unwrap()[0].meta.contains_key("bridges"));
+}
+
+const FORKCAST: &str = "https://forkcast.org";
+
+/// The three indexes: where the site serves each, the fixture standing in
+/// for it, the name it is kept under, and the key holding its records.
+const FORKCAST_INDEXES: [(&str, &str, &str, &str); 3] = [
+    ("/search-light.json", "forkcast_search_light.json", "search-light.json", "calls"),
+    ("/api/eips.json", "forkcast_eips.json", "eips.json", "eips"),
+    ("/api/upgrades.json", "forkcast_upgrades.json", "upgrades.json", "upgrades"),
+];
+
+fn forkcast_adapter(data_dir: &Path) -> ForkcastAdapter {
+    ForkcastAdapter {
+        source_id: "forkcast".into(),
+        base_url: FORKCAST.into(),
+        data_dir: data_dir.to_path_buf(),
+    }
+}
+
+fn forkcast_web() -> FakeWeb {
+    let mut web = FakeWeb::default();
+    for (path, fixture, _, _) in FORKCAST_INDEXES {
+        web.texts.insert(format!("{FORKCAST}{path}"), fixture_text(fixture));
+    }
+    web
+}
+
+fn synced_forkcast(data_dir: &Path) -> ForkcastAdapter {
+    let adapter = forkcast_adapter(data_dir);
+    adapter
+        .sync(&mut forkcast_web(), &everything(), &SyncState::default())
+        .unwrap();
+    adapter
+}
+
+/// A sync is three requests whatever is on disk, and a file is rewritten
+/// only when its records changed. The site stamps two of the three with its
+/// build time on every deploy; that alone is not a change, or every sync
+/// would report one.
+#[test]
+fn a_forkcast_sync_is_three_requests_and_rewrites_only_what_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = forkcast_adapter(dir.path());
+    assert!(adapter.raw_files().is_err(), "unsynced reads as an error, like the other kinds");
+    assert!(!adapter.mirror_complete());
+
+    let mut web = forkcast_web();
+    let requests = Rc::clone(&web.requests);
+    let (stats, advanced) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (3, 0, 0));
+    assert!(advanced.is_none(), "there is no checkpoint to advance");
+    assert_eq!(
+        *requests.borrow(),
+        FORKCAST_INDEXES.map(|(path, ..)| format!("{FORKCAST}{path}"))
+    );
+    assert_eq!(
+        adapter.raw_files().unwrap(),
+        ["eips.json", "search-light.json", "upgrades.json"].map(|name| dir.path().join(name))
+    );
+    assert!(adapter.mirror_complete());
+
+    // The same records again: asked for, not rewritten.
+    let mut web = forkcast_web();
+    let requests = Rc::clone(&web.requests);
+    let (stats, _) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (0, 0, 3));
+    assert_eq!(requests.borrow().len(), 3);
+
+    // A redeploy: a new build stamp, and the JSON laid out differently.
+    let held = fs::read_to_string(dir.path().join("eips.json")).unwrap();
+    let mut web = forkcast_web();
+    for (path, fixture, _, _) in FORKCAST_INDEXES {
+        let mut index: Value = serde_json::from_str(&fixture_text(fixture)).unwrap();
+        index["generatedAt"] = "2031-01-01T00:00:00.000Z".into();
+        web.texts.insert(format!("{FORKCAST}{path}"), index.to_string());
+    }
+    let (stats, _) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (0, 0, 3));
+    assert_eq!(fs::read_to_string(dir.path().join("eips.json")).unwrap(), held);
+
+    // A record changed: that file, and only that file.
+    let mut web = forkcast_web();
+    let edited = fixture_text("forkcast_eips.json")
+        .replace("FOCIL empowers multiple validators", "FOCIL empowers a committee of validators");
+    web.texts.insert(format!("{FORKCAST}/api/eips.json"), edited);
+    let (stats, _) = adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (0, 1, 2));
+    let docs = adapter.parse_file(&dir.path().join("eips.json")).unwrap();
+    assert!(docs.iter().any(|doc| doc.content.contains("a committee of validators")));
+}
+
+/// Each file is the whole of what the source says on its subject, and the
+/// index deletes documents a file no longer yields. So a reply that is not
+/// the index — the site's HTML shell from a moved endpoint, an error body, a
+/// build that published an empty list — must never replace the copy held.
+#[test]
+fn a_forkcast_sync_refuses_a_reply_that_is_not_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = synced_forkcast(dir.path());
+
+    for (path, fixture, name, list) in FORKCAST_INDEXES {
+        for body in [
+            "<!DOCTYPE html><html><body>Page not found</body></html>".to_string(),
+            "\u{feff}\n <html lang=\"en\"><body>shell</body></html>".to_string(),
+            String::new(),
+            "Not Found".to_string(),
+            "{\"error\":\"not found\"}".to_string(),
+            format!("{{\"{list}\": []}}"),
+            format!("{{\"{list}\": {{}}}}"),
+        ] {
+            let mut web = forkcast_web();
+            web.texts.insert(format!("{FORKCAST}{path}"), body.clone());
+            let result = adapter.sync(&mut web, &everything(), &SyncState::default());
+            let err = result.err().unwrap_or_else(|| panic!("{path} accepted {body:?}"));
+            assert!(
+                err.to_string().contains(&format!("did not return Forkcast's `{list}` index")),
+                "{path} {body:?}: {err}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join(name)).unwrap(),
+            fixture_text(fixture),
+            "what was on disk is untouched"
+        );
+    }
+}
+
+/// Still JSON, still a list of records — and no longer what this adapter
+/// reads. Almost every field below the list is optional, so a renamed one
+/// parses without complaint into no documents at all, which the index would
+/// take for "all removed upstream"; and one record of the wrong shape fails
+/// its whole file. A sync reads its replies into documents before keeping
+/// any of them, so both are refused while the last good copy is still the
+/// one on disk.
+#[test]
+fn a_forkcast_sync_refuses_an_index_it_cannot_read_into_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = synced_forkcast(dir.path());
+    let fixture = |name: &str| -> Value { serde_json::from_str(&fixture_text(name)).unwrap() };
+
+    // One action item owned by two teams, as a list where a name was.
+    let mut one_bad_record = fixture("forkcast_search_light.json");
+    assert_eq!(one_bad_record["calls"][0]["path"], "acde/250");
+    let entry = one_bad_record["calls"][0]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["kind"] == "action")
+        .unwrap();
+    entry["owner"] = serde_json::json!(["CL teams", "EL teams"]);
+
+    let renamed = |name: &str, field: &str, to: &str| {
+        let text = fixture_text(name);
+        assert!(text.contains(&format!("\"{field}\":")), "{name} has no {field}");
+        text.replace(&format!("\"{field}\":"), &format!("\"{to}\":"))
+    };
+
+    for (path, body, list, why) in [
+        (
+            "/search-light.json",
+            one_bad_record.to_string(),
+            "calls",
+            "`calls` record 1 (acde/250) does not fit: invalid type: sequence, expected a string",
+        ),
+        (
+            "/search-light.json",
+            renamed("forkcast_search_light.json", "entries", "items"),
+            "calls",
+            "3 calls, none with a summary in the fields it reads",
+        ),
+        // Prose still makes documents of these; what is gone is every EIP's
+        // standing, and with it each upgrade's list.
+        (
+            "/api/eips.json",
+            renamed("forkcast_eips.json", "forkRelationships", "forks"),
+            "upgrades",
+            "upgrades none of which an EIP record names as its fork — a field renamed here or in the EIP index",
+        ),
+        (
+            "/api/eips.json",
+            renamed("forkcast_eips.json", "title", "name"),
+            "eips",
+            "`eips` record 1 (1) does not fit: missing field `title`",
+        ),
+        (
+            "/api/upgrades.json",
+            renamed("forkcast_upgrades.json", "id", "slug"),
+            "upgrades",
+            "`upgrades` record 1 does not fit: missing field `id`",
+        ),
+    ] {
+        let mut web = forkcast_web();
+        web.texts.insert(format!("{FORKCAST}{path}"), body);
+        // A good reply in the same sync, with a change in it worth keeping:
+        // the three are one build of the site, kept or refused together.
+        if path != "/api/eips.json" {
+            let edited = fixture_text("forkcast_eips.json")
+                .replace("FOCIL empowers multiple validators", "FOCIL empowers a committee of validators");
+            web.texts.insert(format!("{FORKCAST}/api/eips.json"), edited);
+        }
+        let err = adapter
+            .sync(&mut web, &everything(), &SyncState::default())
+            .err()
+            .unwrap_or_else(|| panic!("{path} accepted: {why}"))
+            .to_string();
+        assert!(err.contains(&format!("did not return Forkcast's `{list}` index")), "{err}");
+        assert!(err.contains(why), "{err}");
+        assert!(err.contains("nothing on disk was changed"), "{err}");
+        for (_, fixture, name, _) in FORKCAST_INDEXES {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(name)).unwrap(),
+                fixture_text(fixture),
+                "{path}: {name} was rewritten"
+            );
+        }
+    }
+
+    // And on a first sync there is no slice of the source left behind.
+    let fresh = tempfile::tempdir().unwrap();
+    let adapter = forkcast_adapter(fresh.path());
+    let mut web = forkcast_web();
+    web.texts.insert(
+        format!("{FORKCAST}/api/upgrades.json"),
+        renamed("forkcast_upgrades.json", "id", "slug"),
+    );
+    assert!(adapter.sync(&mut web, &everything(), &SyncState::default()).is_err());
+    assert!(adapter.raw_files().is_err(), "a refused first sync kept something");
+}
+
+/// A byte-order mark in front of a reply is not part of its JSON. Kept on
+/// disk it would make the held copy unreadable to the comparison, and every
+/// sync after it a rewrite reported as a change.
+#[test]
+fn a_forkcast_reply_with_a_byte_order_mark_is_the_same_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = forkcast_adapter(dir.path());
+    let marked = || {
+        let mut web = FakeWeb::default();
+        for (path, fixture, _, _) in FORKCAST_INDEXES {
+            web.texts
+                .insert(format!("{FORKCAST}{path}"), format!("\u{feff}{}", fixture_text(fixture)));
+        }
+        web
+    };
+    let (stats, _) = adapter.sync(&mut marked(), &everything(), &SyncState::default()).unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (3, 0, 0));
+    let (stats, _) = adapter.sync(&mut marked(), &everything(), &SyncState::default()).unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (0, 0, 3));
+    // Nor is it a change when the mark comes and goes.
+    let (stats, _) = adapter
+        .sync(&mut forkcast_web(), &everything(), &SyncState::default())
+        .unwrap();
+    assert_eq!((stats.fetched, stats.updated, stats.skipped), (0, 0, 3));
+    assert_eq!(adapter.parse_file(&dir.path().join("search-light.json")).unwrap().len(), 2);
+}
+
+/// A sync keeps all three files or none, so a mirror short of one is a
+/// write that failed partway or a file removed by hand. What is there is
+/// still indexable where it stands alone; the adapter just says the mirror
+/// is not whole, which is what keeps the deletion pass away from it.
+#[test]
+fn a_forkcast_mirror_missing_a_file_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = synced_forkcast(dir.path());
+    fs::remove_file(dir.path().join("eips.json")).unwrap();
+
+    assert!(!adapter.mirror_complete());
+    assert_eq!(
+        adapter.raw_files().unwrap(),
+        ["search-light.json", "upgrades.json"].map(|name| dir.path().join(name))
+    );
+    assert_eq!(adapter.parse_file(&dir.path().join("search-light.json")).unwrap().len(), 2);
+    // An upgrade lists its EIPs and is dated by their stage changes.
+    // Without the EIP index that is an error, not a set of documents with
+    // no list and no date.
+    assert!(adapter.parse_file(&dir.path().join("upgrades.json")).is_err());
+
+    // And the other way about: an EIP's undated standing is dated by its
+    // upgrade, so without the upgrades it is an error, not older dates.
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = synced_forkcast(dir.path());
+    fs::remove_file(dir.path().join("upgrades.json")).unwrap();
+    assert!(!adapter.mirror_complete());
+    assert!(adapter.parse_file(&dir.path().join("eips.json")).is_err());
+
+    let stray = dir.path().join("calls.json");
+    fs::write(&stray, "{\"calls\": []}").unwrap();
+    let err = adapter.parse_file(&stray).unwrap_err();
+    assert!(err.to_string().contains("not one of Forkcast's indexes"), "{err}");
+}
+
+/// A call is one document, cited at its page and dated by the call. What
+/// was decided leads: it is what a call is looked up for. The recording
+/// offsets every entry carries are left behind.
+#[test]
+fn a_forkcast_call_is_one_document_with_its_decisions_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = synced_forkcast(dir.path());
+    let docs = adapter.parse_file(&dir.path().join("search-light.json")).unwrap();
+    let ids: Vec<&str> = docs.iter().map(|doc| doc.id.as_str()).collect();
+    assert_eq!(ids, ["forkcast/calls/acde/250", "forkcast/calls/acdt/087"]);
+
+    let call = &docs[0];
+    assert_eq!(call.source, "forkcast");
+    assert_eq!(call.url, "https://forkcast.org/calls/acde/250");
+    assert_eq!(call.title, "ACDE #250 - December 3, 2026");
+    assert_eq!(call.published, "2026-12-03T00:00:00Z");
+    assert_eq!(call.author, None, "a generated summary has no author to name");
+
+    let body = &call.content;
+    assert!(
+        body.starts_with(
+            "## Key decisions\n\n\
+             - Glamsterdam mainnet target: January 26, 2027 (epoch 505600), contingent on clean Hoodi fork\n\
+             - All 6 EL clients prefer removing FOCIL from Hegota; the formal decision is for ACDC next week\n\n\
+             ## Targets\n\n- Hoodi fork — December 15, 2026\n\n\
+             ## Action items\n\n\
+             - CL teams: post Heze (CL) scope thoughts on Ben's R&D Discord post by Tuesday ahead of ACDC \
+             — owner: CL client teams\n\n\
+             ## Highlights\n\n### Fork status and schedule\n\n\
+             - Hoodi fork December 15; missing Reth (EL) and Prysm/Grandine (CL) releases\n\
+             - Glamsterdam mainnet penciled in January 26, 2027 (epoch 505600); confirmed post-Hoodi success\n\n\
+             ### Hegota scope\n\n- FOCIL champions"
+        ),
+        "{body}"
+    );
+    // A note's text opens by repeating its heading; the document says it once.
+    assert!(
+        body.contains("\n\n## Notes\n\n### New ACDE Facilitators\n\nToni Wahrstaetter and Marc (wolovim)"),
+        "{body}"
+    );
+    assert_eq!(body.matches("New ACDE Facilitators").count(), 1, "{body}");
+    assert!(!body.contains("00:11:26"), "a recording offset survived:\n{body}");
+}
+
+/// A call held together with a breakout is in the index twice, under one
+/// path — and so one page. Both parts are the one document that page gets,
+/// the call leading whichever the file lists first.
+#[test]
+fn a_forkcast_breakout_joins_the_document_of_its_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = synced_forkcast(dir.path());
+    let listed: Value = serde_json::from_str(&fixture_text("forkcast_search_light.json")).unwrap();
+    let acdt: Vec<&Value> = listed["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|call| call["path"] == "acdt/087")
+        .collect();
+    assert_eq!(acdt.len(), 2);
+    assert_eq!(acdt[0]["breakout"], "cl", "the fixture lists the breakout first");
+
+    let docs = adapter.parse_file(&dir.path().join("search-light.json")).unwrap();
+    let call = &docs[1];
+    assert_eq!(call.id, "forkcast/calls/acdt/087");
+    assert_eq!(call.title, "ACDT #87 - July 13, 2026");
+    assert_eq!(call.url, "https://forkcast.org/calls/acdt/087");
+    let body = &call.content;
+    assert!(body.starts_with("## Highlights\n\n### Fork status and schedule\n\n- Glamsterdam devnet-6"), "{body}");
+    assert!(
+        body.contains(
+            "\n\n# ACDT #87 - CL Breakout - July 13, 2026\n\n\
+             ## Key decisions\n\n- Skip-slot head reward behavior kept as originally designed"
+        ),
+        "{body}"
+    );
+    assert!(
+        body.ends_with("- Review and approve consensus-specs PRs #5442 and #5443 — owner: CL teams"),
+        "{body}"
+    );
+}
+
+/// Most of the EIP index is metadata copied from the EIPs themselves, which
+/// the corpus already holds as specifications. A record becomes a document
+/// only when Forkcast adds something: where the EIP stands in an upgrade,
+/// or its own account of it.
+#[test]
+fn a_forkcast_eip_record_is_a_document_only_when_it_says_something() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = synced_forkcast(dir.path());
+    let docs = adapter.parse_file(&dir.path().join("eips.json")).unwrap();
+    let ids: Vec<&str> = docs.iter().map(|doc| doc.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["4762", "7702", "7805", "7928", "8141"].map(|n| format!("forkcast/eips/{n}")),
+        "EIP-1 is in the index with nothing but its metadata"
+    );
+
+    let focil = &docs[2];
+    assert_eq!(focil.url, "https://forkcast.org/eips/7805");
+    // Not the specification's title: a different document about the same EIP.
+    assert_eq!(
+        focil.title,
+        "EIP-7805: Fork-choice enforced Inclusion Lists (FOCIL) — upgrade status"
+    );
+    assert_eq!(focil.author, None, "the record's authors wrote the EIP, not this");
+    // The day its standing last changed, which is what the record is for.
+    assert_eq!(focil.published, "2026-12-10T00:00:00Z");
+
+    let body = &focil.content;
+    assert!(
+        body.starts_with(
+            "Allow a committee of validators to force-include a set of transactions in every \
+             execution payload\n\n\
+             ## Upgrade inclusion\n\n\
+             ### Glamsterdam: Declined for Inclusion (DFI)\n\n\
+             Was a headliner candidate for this upgrade. Champions: Jihoon Song, soispoke.\n\n\
+             - Considered for Inclusion (CFI)\n\
+             - Declined for Inclusion (DFI) — 2025-12-11, ACDC #171\n\n"
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "### Hegota: Declined for Inclusion (DFI)\n\n\
+             Headliner for this upgrade. Champions: Jihoon Song, soispoke.\n\n\
+             - Considered for Inclusion (CFI) — 2025-12-11, ACDC #171\n\
+             - Scheduled for Inclusion (SFI) — 2026-02-19, ACDC #175\n\
+             - Declined for Inclusion (DFI) — 2026-12-10, ACDC #193\n\n\
+             Presentations:\n\
+             - Headliner proposal — 2026-01-27: https://ethereum-magicians.org/t/hegota-headliner-proposal-focil-eip-7805/27604\n\
+             - Headliner presentation — 2026-02-05, ACDC #174\n\n"
+        ),
+        "{body}"
+    );
+    assert!(body.contains("\n\n## In plain terms\n\nFOCIL empowers multiple validators"), "{body}");
+    assert!(body.contains("\n\n## Benefits\n\n- Provides strong censorship resistance guarantees\n"), "{body}");
+    assert!(body.contains("\n\n## Stakeholder impacts\n\n- End users: Strong protection"), "{body}");
+    assert!(body.contains("\n- Execution-layer clients: "), "{body}");
+    assert!(body.contains("\n\n## North star alignment\n\n- Scale L1: "), "{body}");
+    // Who vetted the prose is the reader's to know. Most of it: nobody yet.
+    assert!(body.ends_with("\n\nForkcast reviewer: bot"), "{body}");
+    // A champion's name is part of the record; their handle is theirs.
+    assert!(fixture_text("forkcast_eips.json").contains("jih2nn"));
+    assert!(!body.contains("jih2nn"), "{body}");
+
+    // An inclusion recorded before Forkcast kept dates. Not the day the EIP
+    // was created (2024-05-07), a year before what the record states: the
+    // day Pectra activated, by which it was certainly so.
+    let set_code = &docs[1];
+    assert_eq!(set_code.published, "2025-05-07T00:00:00Z");
+    assert!(set_code.content.contains("### Pectra: Included\n\n- Included\n\n"), "{}", set_code.content);
+
+    // The same in an upgrade still ahead has no such bound. Nothing dates
+    // it but the EIP — known to be early, and not guessed at.
+    let access_lists = &docs[3];
+    assert!(
+        access_lists.content.contains("### Glamsterdam: Scheduled for Inclusion (SFI)\n\n"),
+        "{}",
+        access_lists.content
+    );
+    assert_eq!(access_lists.published, "2025-03-31T00:00:00Z");
+
+    // Prose and no standing in any upgrade: no inclusion section to show,
+    // and nothing to date it by but the EIP.
+    let stateless = &docs[0];
+    assert_eq!(stateless.published, "2022-02-03T00:00:00Z");
+    assert!(!stateless.content.contains("## Upgrade inclusion"), "{}", stateless.content);
+    assert!(stateless.content.contains("## In plain terms\n\n"), "{}", stateless.content);
+
+    assert!(docs[3].content.contains("\n\n## Supporting documents\n\n- "), "{}", docs[3].content);
+}
+
+/// An upgrade's document is what its page shows: status, activation, and
+/// which EIPs stand where — the last joined in from the EIP index. That join
+/// is also the date of an upgrade that has not shipped: the file's only
+/// timestamp is the site's build time, so its scope's last change is used.
+#[test]
+fn a_forkcast_upgrade_lists_its_eips_and_is_dated_by_its_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = synced_forkcast(dir.path());
+    let docs = adapter.parse_file(&dir.path().join("upgrades.json")).unwrap();
+    let ids: Vec<&str> = docs.iter().map(|doc| doc.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["the-merge", "pectra", "fusaka", "glamsterdam", "hegota"].map(|id| format!("forkcast/upgrade/{id}"))
+    );
+
+    // Shipped: dated by its activation. No page of its own on the site.
+    let merge = &docs[0];
+    assert_eq!(merge.title, "The Merge");
+    assert_eq!(merge.url, "https://forkcast.org/upgrades");
+    assert_eq!(merge.published, "2022-09-15T00:00:00Z");
+    assert!(merge.content.ends_with("Status: Live.\nActivated on mainnet: Sep 15, 2022."), "{}", merge.content);
+
+    let pectra = &docs[1];
+    assert_eq!(pectra.published, "2025-05-07T00:00:00Z");
+    assert!(
+        pectra.content.contains("## EIPs by inclusion stage\n\n### Included\n\n- EIP-7702: "),
+        "{}",
+        pectra.content
+    );
+
+    let fusaka = &docs[2];
+    assert_eq!(fusaka.url, "https://forkcast.org/upgrade/fusaka");
+    assert_eq!(fusaka.published, "2025-12-03T00:00:00Z");
+    assert!(
+        fusaka.content.ends_with(
+            "Status: Live.\n\
+             Activated on mainnet: Dec 3, 2025 (block 23935694, epoch 411392, slot 13164544).\n\
+             Highlights: PeerDAS (EIP-7594), gas limit increase, introduce BPOs."
+        ),
+        "{}",
+        fusaka.content
+    );
+
+    // Not shipped: FOCIL's decline on 2025-12-11 is the last dated change
+    // among its EIPs here (EIP-7928's scheduling carries no date).
+    let glamsterdam = &docs[3];
+    assert_eq!(glamsterdam.title, "Glamsterdam Upgrade");
+    assert_eq!(glamsterdam.url, "https://forkcast.org/upgrade/glamsterdam");
+    assert_eq!(glamsterdam.published, "2025-12-11T00:00:00Z");
+    let body = &glamsterdam.content;
+    // The estimate keeps the site's own caveat attached to it, and one more:
+    // it moves without any EIP changing stage, so it is not an estimate "as
+    // of" the date above, which is how a projection is otherwise read.
+    assert!(
+        body.contains(
+            "Status: Upcoming.\n\
+             Mainnet activation: TBD.\n\
+             Projected mainnet activation: 2027-01-26 — Forkcast's current planning estimate, \
+             not an announced date. Forkcast does not say when it made this estimate; this \
+             record's date is the day the upgrade's EIP list last changed, which can be earlier.\n\
+             Hardfork meta thread: https://ethereum-magicians.org/t/eip-7773-glamsterdam-network-upgrade-meta-thread/21195\n\n\
+             ## EIPs by inclusion stage\n\n\
+             ### Scheduled for Inclusion (SFI)\n\n\
+             - EIP-7928: Block-Level Access Lists (headliner)\n\n\
+             ### Declined for Inclusion (DFI)\n\n\
+             - EIP-7805: Fork-choice enforced Inclusion Lists (FOCIL)\n\n\
+             ## Client team perspectives\n\n\
+             - Besu (EL) — headliner view: https://hackmd.io/@RoboCopsGoneMad/Ski-5cHLge; \
+             candidate EIPs: https://hackmd.io/@RoboCopsGoneMad/GlamTiers\n"
+        ),
+        "{body}"
+    );
+    assert!(!body.contains("EIP-8141"), "another upgrade's EIP:\n{body}");
+
+    // The record names the fork "Hegota"; the upgrade is "Hegotá", id "hegota".
+    let hegota = &docs[4];
+    assert_eq!(hegota.title, "Hegotá Upgrade");
+    assert_eq!(hegota.published, "2026-12-10T00:00:00Z");
+    assert!(
+        hegota.content.contains(
+            "### Scheduled for Inclusion (SFI)\n\n- EIP-8141: Frame Transaction (headliner)\n\n\
+             ### Declined for Inclusion (DFI)\n\n- EIP-7805: Fork-choice enforced Inclusion Lists (FOCIL) (headliner)"
+        ),
+        "{}",
+        hegota.content
+    );
+}
+
+/// An upgrade listed before any of its EIPs has a dated standing has
+/// nothing to be dated by, and a result with no date cannot be weighed
+/// against the ones it disagrees with. It is left out until it has one —
+/// and it is no reason to refuse the rest.
+#[test]
+fn a_forkcast_upgrade_with_nothing_to_date_it_by_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = forkcast_adapter(dir.path());
+    let mut listed: Value = serde_json::from_str(&fixture_text("forkcast_upgrades.json")).unwrap();
+    listed["upgrades"].as_array_mut().unwrap().push(serde_json::json!({
+        "id": "i-star",
+        "name": "The upgrade after Hegotá",
+        "status": "Planning",
+        "activationDateLabel": "TBD",
+        "projectedActivation": "2028-01-12"
+    }));
+    let mut web = forkcast_web();
+    web.texts.insert(format!("{FORKCAST}/api/upgrades.json"), listed.to_string());
+    adapter.sync(&mut web, &everything(), &SyncState::default()).unwrap();
+
+    let docs = adapter.parse_file(&dir.path().join("upgrades.json")).unwrap();
+    assert_eq!(docs.len(), 5);
+    assert!(docs.iter().all(|doc| !doc.published.is_empty() && !doc.id.ends_with("/i-star")));
 }

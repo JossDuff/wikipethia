@@ -11,7 +11,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use wikipethia_fetch::{
-    Adapter, DiscordArchiveAdapter, DiscourseAdapter, FeedAdapter, PageAdapter, RepoAdapter,
+    Adapter, DiscordArchiveAdapter, DiscourseAdapter, FeedAdapter, ForkcastAdapter, PageAdapter,
+    RepoAdapter,
 };
 use serde::Deserialize;
 
@@ -56,6 +57,7 @@ pub enum Kind {
     Feed,
     Page,
     DiscordArchive,
+    Forkcast,
 }
 
 impl Kind {
@@ -66,13 +68,15 @@ impl Kind {
             Kind::Feed => "feed",
             Kind::Page => "page",
             Kind::DiscordArchive => "discord_archive",
+            Kind::Forkcast => "forkcast",
         }
     }
 
     /// Kinds that run an open-ended crawl loop against their host. The
     /// per-host politeness rule is enforced by host-uniqueness for these;
-    /// repo sources make a bounded handful of requests and are exempt, and
-    /// a page makes exactly one.
+    /// repo sources make a bounded handful of requests and are exempt. A
+    /// page makes exactly one and forkcast exactly three — not crawls, but
+    /// held to a host of their own by a check of their own in `parse`.
     ///
     /// A Discord archive crawls: its first sync is a request per day file,
     /// thousands of them — against raw.githubusercontent.com, not the
@@ -157,6 +161,8 @@ pub enum SourceSpec {
         /// manifest. Never empty.
         channels: Vec<String>,
     },
+    /// forkcast.org's published indexes. Declares nothing beyond `url`.
+    Forkcast,
 }
 
 impl Manifest {
@@ -205,9 +211,12 @@ impl Manifest {
             // throttles: next to another page on its host, or at either end
             // of a crawl of it, that request lands inside the same second.
             // Fetched once, so it could only happen on the first build — and
-            // the rule has no "only once" clause.
+            // the rule has no "only once" clause. Forkcast is the same case
+            // with less excuse: three requests, paced against each other but
+            // not against another source's, and on every sync.
+            let unpaced = |kind: Kind| matches!(kind, Kind::Page | Kind::Forkcast);
             let meets_a_page = |a: &Source, b: &Source| {
-                (a.kind == Kind::Page && (b.kind == Kind::Page || b.kind.crawls()))
+                (unpaced(a.kind) && (unpaced(b.kind) || b.kind.crawls()))
                     && a.request_host() == b.request_host()
             };
             if let Some(other) = sources
@@ -216,9 +225,10 @@ impl Manifest {
             {
                 bail!(
                     "sources.toml: {:?} and {:?} are on the same host, and a page's one \
-                     request is not rate-limited against another source's — that would \
-                     break the one-request-per-second-per-host rule. A second page on a \
-                     host needs a limiter shared between sources first",
+                     request (or forkcast's three) is not rate-limited against another \
+                     source's — that would break the one-request-per-second-per-host \
+                     rule. A second such source on a host needs a limiter shared between \
+                     sources first",
                     other.id,
                     source.id
                 );
@@ -533,6 +543,9 @@ fn validate(raw: RawSource) -> anyhow::Result<Source> {
                         author: raw.author.clone(),
                     }
                 }
+                // Nothing to declare: the kind knows which files the site
+                // serves, and `url` says where the site is.
+                Kind::Forkcast => SourceSpec::Forkcast,
                 Kind::Repo | Kind::Page | Kind::DiscordArchive => unreachable!(),
             }
         }
@@ -626,6 +639,11 @@ pub fn adapter_for(source: &Source) -> Box<dyn Adapter> {
             repo_url: source.url.clone(),
             branch: branch.clone(),
             channels: channels.clone(),
+            data_dir,
+        }),
+        SourceSpec::Forkcast => Box::new(ForkcastAdapter {
+            source_id: source.id.clone(),
+            base_url: source.url.clone(),
             data_dir,
         }),
     }
@@ -1107,6 +1125,82 @@ mod tests {
         assert!(doc_url.contains("repo- and page-only"), "{doc_url}");
         let dated = err(ARCHIVE.replace("tier = ", "published = \"2026-12-09\"\n        tier = "));
         assert!(dated.contains("page-only"), "{dated}");
+    }
+
+    const FORKCAST: &str = r#"
+        [[sources]]
+        id = "forkcast"
+        kind = "forkcast"
+        url = "https://forkcast.org"
+        tier = "process"
+    "#;
+
+    #[test]
+    fn a_forkcast_source_parses_and_builds_its_adapter() {
+        let manifest = Manifest::parse(FORKCAST).unwrap();
+        let source = &manifest.sources[0];
+        assert_eq!(source.kind, Kind::Forkcast);
+        assert!(matches!(source.spec, SourceSpec::Forkcast));
+        let _ = adapter_for(source);
+        assert_eq!(source.public_url(), "https://forkcast.org");
+        // Three requests a sync, however much the site holds: not a crawl.
+        assert!(!Kind::Forkcast.crawls());
+        assert_eq!(Manifest::parse(&format!("{GOOD}{FORKCAST}")).unwrap().sources.len(), 6);
+    }
+
+    /// Its three requests are paced against each other and nothing else, so
+    /// — like a page — it shares its host with no source whose requests
+    /// could land beside them: the site's own feed, a page from it, a second
+    /// tracker. A repo elsewhere is no concern of this rule.
+    #[test]
+    fn a_forkcast_source_must_have_its_host_to_itself() {
+        let err = |text: String| Manifest::parse(&text).unwrap_err().to_string();
+        let feed = r#"
+            [[sources]]
+            id = "forkcast-feed"
+            kind = "feed"
+            url = "https://forkcast.org/feed.xml"
+            tier = "process"
+        "#;
+        let page = r#"
+            [[sources]]
+            id = "forkcast-about"
+            kind = "page"
+            url = "https://forkcast.org/about.md"
+            doc_url = "https://forkcast.org/about"
+            published = "2026-12-10"
+            tier = "process"
+        "#;
+        for other in [feed, page] {
+            for text in [format!("{FORKCAST}{other}"), format!("{other}{FORKCAST}")] {
+                let msg = err(text);
+                assert!(msg.contains("same host"), "{msg}");
+                assert!(msg.contains("forkcast"), "{msg}");
+            }
+        }
+        Manifest::parse(&format!("{GOOD}{FORKCAST}")).unwrap();
+    }
+
+    /// The kind knows which files the site serves, so there is nothing to
+    /// declare — and a field borrowed from another kind would be read by
+    /// nobody, which is worse said late than now.
+    #[test]
+    fn a_forkcast_source_declares_nothing_but_its_url() {
+        let err = |text: String| Manifest::parse(&text).unwrap_err().to_string();
+        for (field, owner) in [
+            ("branch = \"main\"", "repo- and discord_archive-only"),
+            ("paths = [\"public\"]", "repo- and discord_archive-only"),
+            ("doc_url = \"https://forkcast.org/{path}\"", "repo- and page-only"),
+            ("file_types = [\"json\"]", "repo-only"),
+            ("published = \"2026-12-10\"", "page-only"),
+            ("author = \"Forkcast\"", "page- and feed-only"),
+            ("author_selector = \".byline\"", "feed-only"),
+            ("drop_selectors = [\".crumb\"]", "feed-only"),
+        ] {
+            let msg = err(FORKCAST.replace("tier = ", &format!("{field}\n        tier = ")));
+            assert!(msg.contains(owner), "{field}: {msg}");
+            assert!(msg.contains("forkcast"), "{field}: {msg}");
+        }
     }
 
     #[test]

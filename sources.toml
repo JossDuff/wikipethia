@@ -16,10 +16,12 @@
 #       ROADMAP's "git adapter", no git involved); "feed" walks an RSS feed
 #       and fetches each article; "page" fetches one Markdown document;
 #       "discord_archive" reads chosen channels of the Eth R&D Discord
-#       archive, one document per channel per day.
+#       archive, one document per channel per day; "forkcast" reads the
+#       upgrade tracker at forkcast.org through the JSON indexes it
+#       publishes.
 # url:  the forum/repo/feed URL, no trailing slash. For a page, the
 #       Markdown file itself. For a discord_archive, the archive's GitHub
-#       repository.
+#       repository. For forkcast, the site.
 # tier: opaque source-quality label carried on every search result.
 #
 # repo kinds only:
@@ -60,6 +62,10 @@
 #           channel's threads (`<channel>/_threads/…`) come with it; its
 #           attachments do not. Document URLs and dates come from the
 #           archive's own layout, so there is no `doc_url` to set.
+#
+# forkcast kinds: nothing to set. The kind knows which three files the
+# site serves — /search-light.json, /api/eips.json, /api/upgrades.json —
+# and a sync is one request for each.
 
 [[sources]]
 id = "ethresearch"
@@ -269,3 +275,40 @@ url = "https://ethlabs.org/writings/feed.xml"
 author_selector = ".xname, .byline a"
 drop_selectors = [".crumb", ".xhead", ".xmeta", ".xfoot", ".backlink", ".byline", ".anchor"]
 tier = "blog"
+
+[[sources]]
+# Forkcast — the AllCoreDevs process as the people running it track it:
+# protocol calls summarized, and every EIP's inclusion stage in each
+# network upgrade, with the date and the call it changed on.
+#
+# It continues the record `pm` stops keeping, hence the same tier. That
+# source's hand-written notes end with ACDE #204 (2025-01-30) and ACDC #150
+# (2025-02-06). What ethereum/pm has committed daily since is ACDbot's
+# output — transcripts and summaries under .github/, which the `pm` entry
+# excludes — and Forkcast is where those summaries are published, with its
+# own notes and key decisions added. Not without a gap: its summaries begin
+# 2025-09-25 (ACDE) and 2025-10-02 (ACDC), breakout calls from 2025-08-15;
+# the months before have a transcript and no summary.
+#
+# The same calls are also summarized in EthMagicians' protocol-call
+# threads, by Zoom's AI from the uncorrected transcript: 51 of those say
+# "Fossil" for FOCIL, and 26 of them never say FOCIL at all. Forkcast's
+# are made from a transcript with the vocabulary corrected, and are the
+# better record of the two.
+#
+# Three kinds of document: a call (`forkcast/calls/acde/250`), an EIP's
+# upgrade record (`forkcast/eips/7805` — only the ~190 EIPs Forkcast says
+# something about; the rest of its index is metadata the `eips` source
+# already holds), and an upgrade (`forkcast/upgrade/glamsterdam`).
+#
+# Machine-written, mostly, and worth knowing when weighing it: the call
+# summaries are generated from the Zoom transcript, and most EIP records
+# are marked `reviewer: "bot"` — a line each record's document carries.
+#
+# Left out on purpose: the raw transcripts and Zoom chat logs. They are
+# people thinking out loud; mixed into search they would do what Discord
+# chat did before it got a tool of its own.
+id = "forkcast"
+kind = "forkcast"
+url = "https://forkcast.org"
+tier = "process"
