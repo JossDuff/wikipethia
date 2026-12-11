@@ -79,8 +79,12 @@ BIN=$(command -v "$BIN") && BIN=$(realpath -e "$BIN") \
     || die "wikipethia binary not found (${WIKIPETHIA_BIN:-wikipethia}) — cargo install --path wikipethia --root /usr/local"
 
 # ---- 1. Which release? ---------------------------------------------------
-# Newest non-draft, non-prerelease tag of the corpus-YYYY-MM-DD shape. Tags
-# sort as dates, so `sort -r | head -1` is the newest. Marking a release as
+# Newest non-draft, non-prerelease tag of the corpus-YYYY-MM-DD shape, with
+# an optional -vN for a second snapshot the same day (`publish` refuses a
+# tag that exists, so the re-publish gets --tag corpus-YYYY-MM-DD-v2). A
+# version sort orders dates first, then the bare tag before -v2 before -v10,
+# so `sort -rV | head -1` is the newest; plain `sort -r` would put -v10
+# below -v2. Marking a release as
 # a prerelease (`gh release edit <tag> --prerelease`) hides it from this
 # box without deleting it — the switch for "published, but not for the
 # endpoint yet". /releases/latest is deliberately not used: it would follow
@@ -92,8 +96,8 @@ releases_json=$(curl -fsS --retry 3 \
 
 tag=$(jq -r '.[] | select(.draft == false and .prerelease == false)
                  | .tag_name
-                 | select(test("^corpus-[0-9]{4}-[0-9]{2}-[0-9]{2}$"))' \
-        <<<"$releases_json" | sort -r | head -n1)
+                 | select(test("^corpus-[0-9]{4}-[0-9]{2}-[0-9]{2}(-v[0-9]+)?$"))' \
+        <<<"$releases_json" | sort -rV | head -n1)
 if [[ -z "$tag" ]]; then
     log "no corpus-* release found in $REPO — nothing to pull"
     exit 0

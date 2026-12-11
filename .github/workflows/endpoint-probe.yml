@@ -57,8 +57,8 @@ jobs:
             "https://api.github.com/repos/$REPO/releases?per_page=30")
           tag=$(jq -r '.[] | select(.draft == false and .prerelease == false)
                            | .tag_name
-                           | select(test("^corpus-[0-9]{4}-[0-9]{2}-[0-9]{2}$"))' \
-                  <<<"$releases" | sort -r | head -n1)
+                           | select(test("^corpus-[0-9]{4}-[0-9]{2}-[0-9]{2}(-v[0-9]+)?$"))' \
+                  <<<"$releases" | sort -rV | head -n1)
           if [[ -z "$tag" ]]; then
             echo "no corpus-* release published; nothing to compare against"
             exit 0
