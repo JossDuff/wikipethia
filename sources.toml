@@ -234,13 +234,14 @@ tier = "foundation"
 # Tier "chat": unedited, real-time discussion. It shows where a debate
 # stands, not what was decided, and the tool descriptions say so.
 #
-# Channels, not the whole server (170 of them). The first five are the
+# Channels, not the whole server (170 of them). The first six are the
 # post-quantum channels — `post-quantum` is the predecessor that went quiet
-# in 2026-09 when the other four were split out. The rest were chosen by
+# in 2026-09 when the first four were split out, and `pq-da` (data
+# availability) was opened on 2026-12-18. The rest were chosen by
 # measurement, 2026-12-09: over the previous 90 days, 119 of the 141
-# messages mentioning post-quantum terms OUTSIDE those five were in these
-# five. `interop`, the busiest channel on the server, had 5; it is devnet
-# operations and stays out.
+# messages mentioning post-quantum terms OUTSIDE the five post-quantum
+# channels of that day were in these five. `interop`, the busiest channel
+# on the server, had 5; it is devnet operations and stays out.
 #
 # No message has an id or a URL in the archive, and the median message is
 # under 150 characters, so the document is a channel day (or a thread day),
@@ -259,6 +260,7 @@ paths = [
   "pq-el",
   "pq-cl",
   "pq-networking",
+  "pq-da",
   "post-quantum",
   "8141-frames",
   "7805-focil",
